@@ -117,21 +117,27 @@ func (n *SniperNest) evaluateSyntheticFills(s *Sniper, t tick.Tick) {
 	}
 }
 
-func (n *SniperNest) cancelActiveEntries(sniperID string, now time.Time) []FireAction {
+// cancelActiveEntries は指定スナイパーの未約定新規エントリー注文をキャンセルします。
+// targetAction が空文字以外の場合は、その売買方向（ACTION_BUY / ACTION_SELL）の注文のみを対象とします。
+func (n *SniperNest) cancelActiveEntries(sniperID string, targetAction order.Action, now time.Time) []FireAction {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
 	var acts []FireAction
 	stats := n.orders.GetInflightStats(sniperID)
 	for _, o := range stats.ActiveOrders {
-		if o != nil && o.CanCancel() && o.CashMargin == order.CASH_MARGIN_MARGIN_ENTRY {
-			o.ToCancelSent()
-			o.CancelSentAt = now
-			acts = append(acts, FireAction{
-				SniperID: sniperID,
-				Bullet:   CancelBullet{OrderID: o.ID},
-			})
+		if o == nil || !o.CanCancel() || o.CashMargin != order.CASH_MARGIN_MARGIN_ENTRY {
+			continue
 		}
+		if targetAction != "" && o.Action != targetAction {
+			continue
+		}
+		o.ToCancelSent()
+		o.CancelSentAt = now
+		acts = append(acts, FireAction{
+			SniperID: sniperID,
+			Bullet:   CancelBullet{OrderID: o.ID},
+		})
 	}
 	return acts
 }
@@ -211,8 +217,8 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 		return acts
 	}
 
-	cancelActiveEntries := func(sniperID string) []FireAction {
-		return n.cancelActiveEntries(sniperID, t.CurrentPriceTime)
+	cancelActiveEntries := func(sniperID string, targetAction order.Action) []FireAction {
+		return n.cancelActiveEntries(sniperID, targetAction, t.CurrentPriceTime)
 	}
 
 	var actions []FireAction
@@ -232,9 +238,7 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 						Reason:    "NET_OFFSET_EXIT_SHORT",
 					})...)
 				}
-				if strings.Contains(ev.sniper.ID, "short") || ev.target.IsShort() {
-					offsetActions = append(offsetActions, cancelActiveEntries(ev.sniper.ID)...)
-				}
+				offsetActions = append(offsetActions, cancelActiveEntries(ev.sniper.ID, order.ACTION_SELL)...)
 			}
 			if len(offsetActions) > 0 {
 				return offsetActions
@@ -249,11 +253,9 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 			}
 			return nil
 		}
-		// ショート側の未約定新規売り注文をキャンセル
+		// 反対方向（売り新規）の未約定エントリー注文をキャンセル（スナイパーID名に依存せず注文方向で判定）
 		for _, ev := range evals {
-			if strings.Contains(ev.sniper.ID, "short") || ev.target.IsShort() {
-				actions = append(actions, cancelActiveEntries(ev.sniper.ID)...)
-			}
+			actions = append(actions, cancelActiveEntries(ev.sniper.ID, order.ACTION_SELL)...)
 		}
 		// 各ロングスナイパーが「自身の目標数量」を発注・維持
 		for _, ev := range evals {
@@ -275,9 +277,7 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 						Reason:    "NET_OFFSET_EXIT_LONG",
 					})...)
 				}
-				if strings.Contains(ev.sniper.ID, "long") || ev.target.IsLong() {
-					offsetActions = append(offsetActions, cancelActiveEntries(ev.sniper.ID)...)
-				}
+				offsetActions = append(offsetActions, cancelActiveEntries(ev.sniper.ID, order.ACTION_BUY)...)
 			}
 			if len(offsetActions) > 0 {
 				return offsetActions
@@ -292,11 +292,9 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 			}
 			return nil
 		}
-		// ロング側の未約定新規買い注文をキャンセル
+		// 反対方向（買い新規）の未約定エントリー注文をキャンセル（スナイパーID名に依存せず注文方向で判定）
 		for _, ev := range evals {
-			if strings.Contains(ev.sniper.ID, "long") || ev.target.IsLong() {
-				actions = append(actions, cancelActiveEntries(ev.sniper.ID)...)
-			}
+			actions = append(actions, cancelActiveEntries(ev.sniper.ID, order.ACTION_BUY)...)
 		}
 		// 各ショートスナイパーが「自身の目標数量」を発注・維持
 		for _, ev := range evals {
@@ -324,7 +322,7 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 					Reason:    "NET_OFFSET_FLAT_SHORT",
 				})...)
 			}
-			actions = append(actions, cancelActiveEntries(ev.sniper.ID)...)
+			actions = append(actions, cancelActiveEntries(ev.sniper.ID, "")...)
 		}
 	}
 

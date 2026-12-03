@@ -1462,3 +1462,39 @@ func TestSniperNest_OffsetExit_MultipleOpposingSnipersParallel(t *testing.T) {
 		t.Fatalf("expected both sniper-short-a and sniper-short-b to exit in parallel, got %+v", seen)
 	}
 }
+
+func TestSniperNest_CancelOpposingEntry_ByOrderActionNotSniperID(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	// スナイパーIDに "long" / "short" を含まない命名でも注文の Action で反対側エントリーがキャンセルされること
+	stratAlpha := &controllableStrategy{target: strategy.TargetPosition{Qty: 0}}
+	stratBeta := &controllableStrategy{target: strategy.TargetPosition{Qty: 100, Price: 2000, OrderType: order.ORDER_TYPE_LIMIT}}
+
+	sAlpha := NewSniper("alpha_bot_7203", sym, stratAlpha, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	sBeta := NewSniper("beta_bot_7203", sym, stratBeta, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("7203", sym, []*Sniper{sAlpha, sBeta}, nil)
+
+	// alpha_bot_7203 に未約定の新規売り注文、beta_bot_7203 に未約定の新規買い注文を登録
+	sellEntry := order.NewOrder("sell-entry-1", "7203", order.ACTION_SELL, 2010, 100,
+		order.WithType(order.ORDER_TYPE_LIMIT),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_ENTRY),
+	)
+	sellEntry.BypassTransition(order.ORDER_STATUS_WAITING, order.STATE_ACTIVE)
+	nest.AddOrder("alpha_bot_7203", sellEntry)
+
+	buyEntry := order.NewOrder("buy-entry-1", "7203", order.ACTION_BUY, 2000, 100,
+		order.WithType(order.ORDER_TYPE_LIMIT),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_ENTRY),
+	)
+	buyEntry.BypassTransition(order.ORDER_STATUS_WAITING, order.STATE_ACTIVE)
+	nest.AddOrder("beta_bot_7203", buyEntry)
+
+	// ネット目標 +100（ロング優勢）のとき、sell-entry-1 のみキャンセルされ buy-entry-1 は維持されること
+	actions := nest.HandleTick(tick.Tick{Symbol: "7203", Price: 2005, CurrentPriceTime: time.Now()})
+	if len(actions) != 1 {
+		t.Fatalf("expected 1 cancel action for sell-entry-1, got %d: %+v", len(actions), actions)
+	}
+	cb, ok := actions[0].Bullet.(CancelBullet)
+	if !ok || cb.OrderID != "sell-entry-1" || actions[0].SniperID != "alpha_bot_7203" {
+		t.Fatalf("expected CancelBullet for alpha_bot_7203/sell-entry-1, got %+v", actions[0])
+	}
+}
