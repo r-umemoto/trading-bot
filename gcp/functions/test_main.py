@@ -1,0 +1,127 @@
+import sys
+import types
+import unittest
+from pathlib import Path
+
+# テスト環境で外部依存 (tweepy / functions_framework / google.events) が未導入でも
+# generate_tweet の単体テストを実行できるように最小スタブを差し込む
+if "tweepy" not in sys.modules:
+    sys.modules["tweepy"] = types.ModuleType("tweepy")
+if "functions_framework" not in sys.modules:
+    ff = types.ModuleType("functions_framework")
+    ff.cloud_event = lambda fn: fn
+    sys.modules["functions_framework"] = ff
+if "google.events.cloud" not in sys.modules:
+    google_mod = types.ModuleType("google")
+    events_mod = types.ModuleType("google.events")
+    cloud_mod = types.ModuleType("google.events.cloud")
+    cloud_mod.firestore = types.ModuleType("firestore")
+    sys.modules.setdefault("google", google_mod)
+    sys.modules.setdefault("google.events", events_mod)
+    sys.modules["google.events.cloud"] = cloud_mod
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import main  # noqa: E402
+
+
+class TestGenerateTweet(unittest.TestCase):
+    def test_full_report_with_execution_metrics(self):
+        report = {
+            "date": "2026-12-07",
+            "total": {
+                "trades": 15,
+                "wins": 7,
+                "losses": 8,
+                "draws": 0,
+                "total_pnl": 10650.0,
+            },
+            "strats": [
+                {"name": "stage_action_long", "total_pnl": 10650.0},
+            ],
+            "execution": {
+                "fills": 15,
+                "completed_trades": 15,
+                "slippage_median_bps": 0.0,
+                "slippage_avg_bps": 1.68,
+                "latency_median_ms": 146.0,
+                "latency_avg_ms": 154.0,
+                "profit_factor": 2.22,
+                "payoff_ratio": 2.54,
+                "edge_bps": 14.5,
+                "avg_pnl": 710.0,
+            },
+        }
+        tweet = main.generate_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 270)
+        self.assertIn("💰本日損益: +10,650円 (15戦 7勝8敗)", tweet)
+        self.assertIn("PF 2.22 / RR 2.54 / 期待値 +14.5bps", tweet)
+        self.assertIn("スリッページ: 中央値 0.00 / 平均 +1.68bps", tweet)
+        self.assertIn("レイテンシ: 中央値 146 / 平均 154ms", tweet)
+        self.assertIn("#シストレ #自動売買", tweet)
+        # 戦略別損益が含まれないこと
+        self.assertNotIn("stage_action_long", tweet)
+        self.assertNotIn("ベスト", tweet)
+
+    def test_negative_pnl_with_draws_and_infinite_ratio(self):
+        report = {
+            "total": {
+                "trades": 21,
+                "wins": 9,
+                "losses": 11,
+                "draws": 1,
+                "total_pnl": -3700.0,
+            },
+            "execution": {
+                "fills": 21,
+                "completed_trades": 21,
+                "slippage_median_bps": 0.0,
+                "slippage_avg_bps": -0.71,
+                "latency_median_ms": 72.0,
+                "latency_avg_ms": 108.0,
+                "profit_factor": 99.99,
+                "payoff_ratio": 99.99,
+                "edge_bps": -3.9,
+            },
+        }
+        tweet = main.generate_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 270)
+        self.assertIn("💰本日損益: -3,700円 (21戦 9勝11敗1分)", tweet)
+        self.assertIn("PF ∞ / RR ∞ / 期待値 -3.9bps", tweet)
+        self.assertIn("スリッページ: 中央値 0.00 / 平均 -0.71bps", tweet)
+
+    def test_no_trades_fallback(self):
+        report = {
+            "total": {
+                "trades": 0,
+                "wins": 0,
+                "losses": 0,
+                "draws": 0,
+                "total_pnl": 0.0,
+            },
+        }
+        tweet = main.generate_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 270)
+        self.assertIn("💰本日損益: +0円 (取引なし)", tweet)
+        self.assertNotIn("📈エッジ", tweet)
+        self.assertIn("#シストレ #自動売買", tweet)
+
+    def test_missing_execution_fallback(self):
+        report = {
+            "total": {
+                "trades": 5,
+                "wins": 3,
+                "losses": 2,
+                "draws": 0,
+                "total_pnl": 4200.0,
+            },
+            "strats": [{"name": "stage_action_long", "total_pnl": 4200.0}],
+        }
+        tweet = main.generate_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 270)
+        self.assertIn("💰本日損益: +4,200円 (5戦 3勝2敗)", tweet)
+        self.assertNotIn("stage_action_long", tweet)
+        self.assertNotIn("📈エッジ", tweet)
+
+
+if __name__ == "__main__":
+    unittest.main()

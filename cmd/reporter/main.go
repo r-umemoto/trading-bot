@@ -22,6 +22,7 @@ func main() {
 		dateStr   = flag.String("date", "", "アップロード対象の日付 (形式: YYYY-MM-DD, 省略時は本日JST)")
 		filePath  = flag.String("file", "", "アップロードする単一のレポートJSONファイルパス (指定時は-dateより優先)")
 		dirPath   = flag.String("dir", "./data/reports", "レポートJSONファイルが格納されているディレクトリ")
+		logsDir   = flag.String("logs-dir", "", "テレメトリログが格納されているディレクトリ (省略時は ./logs/YYYYMMDD 等を自動探索)")
 		projectID = flag.String("project", "", "GCPプロジェクトID (省略時はGCP_PROJECT_ID環境変数またはデフォルト値)")
 		dryRun    = flag.Bool("dry-run", false, "Firestoreへの送信を行わず、読み込んだ内容の確認のみ実行")
 		verbose   = flag.Bool("verbose", false, "詳細ログを出力")
@@ -65,6 +66,30 @@ func main() {
 	if dailyReport.Date == "" {
 		slog.Error("❌ レポートデータの日付が空です")
 		os.Exit(1)
+	}
+
+	// テレメトリログから執行品質・エッジ指標を集計して補完
+	if dailyReport.Execution == nil {
+		if telemetryDir := resolveTelemetryDir(*logsDir, targetFilePath, dailyReport.Date); telemetryDir != "" {
+			metrics, err := reportinfra.LoadExecutionMetricsFromDir(telemetryDir)
+			if err != nil {
+				slog.Warn("⚠️ テレメトリログの集計に失敗しました（基本レポートのみで続行します）",
+					slog.String("logs_dir", telemetryDir),
+					slog.Any("error", err),
+				)
+			} else if metrics != nil {
+				dailyReport.Execution = metrics
+				slog.Info("📡 テレメトリから執行品質・エッジ指標を集計しました",
+					slog.String("logs_dir", telemetryDir),
+					slog.Int("fills", metrics.Fills),
+					slog.Int("completed_trades", metrics.CompletedTrades),
+				)
+			}
+		} else {
+			slog.Debug("テレメトリログディレクトリが見つからないため執行品質集計をスキップします",
+				slog.String("date", dailyReport.Date),
+			)
+		}
 	}
 
 	// 読み込んだレポートの概要表示
@@ -198,6 +223,62 @@ func extractProjectID(jsonPath string) (string, error) {
 	return sa.ProjectID, nil
 }
 
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+// resolveTelemetryDir は対象日のテレメトリログディレクトリ (logs/YYYYMMDD) を解決します。
+func resolveTelemetryDir(customLogsDir, reportFilePath, reportDate string) string {
+	dateCompact := strings.ReplaceAll(reportDate, "-", "")
+
+	if customLogsDir != "" {
+		if dateCompact != "" {
+			sub := filepath.Join(customLogsDir, dateCompact)
+			if dirExists(sub) {
+				return sub
+			}
+		}
+		if dirExists(customLogsDir) {
+			return customLogsDir
+		}
+		return ""
+	}
+
+	if dateCompact == "" {
+		return ""
+	}
+
+	candidates := []string{
+		filepath.Join(".", "logs", dateCompact),
+	}
+
+	// レポートファイルが <root>/data/reports/daily_YYYY-MM-DD.json の構成なら <root>/logs/YYYYMMDD も探索
+	if reportFilePath != "" {
+		absReport, err := filepath.Abs(reportFilePath)
+		if err == nil {
+			reportsDir := filepath.Dir(absReport)
+			dataDir := filepath.Dir(reportsDir)
+			rootDir := filepath.Dir(dataDir)
+			candidates = append(candidates,
+				filepath.Join(rootDir, "logs", dateCompact),
+				filepath.Join(dataDir, "logs", dateCompact),
+			)
+		}
+	}
+
+	if exePath, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exePath), "logs", dateCompact))
+	}
+
+	for _, c := range candidates {
+		if dirExists(c) {
+			return c
+		}
+	}
+	return ""
+}
+
 func printReportSummary(r *report.DailyReport) {
 	fmt.Println()
 	fmt.Println("================ [日次レポート概要] ================")
@@ -211,6 +292,16 @@ func printReportSummary(r *report.DailyReport) {
 	fmt.Printf(" 合計損益   : %.1f 円\n", r.Total.TotalPnL)
 	fmt.Printf(" 銘柄数     : %d 件\n", len(r.Symbols))
 	fmt.Printf(" 戦略数     : %d 件\n", len(r.Strats))
+	if r.Execution != nil {
+		ex := r.Execution
+		fmt.Println(" ---------------- [エッジ / 執行品質] ----------------")
+		fmt.Printf(" PF / RR    : %.2f / %.2f (期待値: %+.2f bps / %+.0f 円)\n",
+			ex.ProfitFactor, ex.PayoffRatio, ex.EdgeBps, ex.AvgPnL)
+		fmt.Printf(" スリッページ: 中央値 %+.2f bps / 平均 %+.2f bps (約定 %d 件)\n",
+			ex.SlippageMedianBps, ex.SlippageAvgBps, ex.Fills)
+		fmt.Printf(" レイテンシ  : 中央値 %.0f ms / 平均 %.0f ms\n",
+			ex.LatencyMedianMs, ex.LatencyAvgMs)
+	}
 	fmt.Println("===================================================")
 	fmt.Println()
 }
