@@ -198,12 +198,16 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 
 	// --- 第二段階：証券会社側でのロック解除を待機しつつ、全決済を完遂する ---
 	safety := 0
+	var lastGetPosErr error
+	lastRemainingCount := 0
 	for {
 		fmt.Println("🔍 最終ポジション確認を実行します...")
 		positions, err := c.marketGateway.GetPositions(ctx, order.PRODUCT_MARGIN)
 		if err != nil {
+			lastGetPosErr = err
 			fmt.Printf("❌ 建玉取得エラー: %v\n", err)
 		} else {
+			lastGetPosErr = nil
 			remainingCount := 0
 			for _, pos := range positions {
 				if pos.LeavesQty <= 0 {
@@ -234,6 +238,7 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 					return err
 				}
 			}
+			lastRemainingCount = remainingCount
 
 			if remainingCount == 0 {
 				fmt.Println("✅ 【完全勝利】すべての建玉の決済が確認されました。ノーポジションです。")
@@ -260,7 +265,10 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 	}
 
 	fmt.Println("⚠️ 警告: 一部の建玉が未決済のままですが、強制決済プロセスを終了します。持ち越しリスクに注意してください。")
-	return nil
+	if lastGetPosErr != nil {
+		return fmt.Errorf("強制決済プロセスがリトライ上限に達しました（建玉取得失敗）: %w", lastGetPosErr)
+	}
+	return fmt.Errorf("強制決済プロセスがリトライ上限に達しましたが、未決済の建玉が %d 件残っています（持ち越しリスクあり）", lastRemainingCount)
 }
 
 func buildForceExitOrder(pos position.Position, qty float64) *order.Order {

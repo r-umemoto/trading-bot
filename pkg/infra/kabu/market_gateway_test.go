@@ -25,6 +25,7 @@ type MockKabuClient struct {
 	RegisterCount   int
 	GetBoardCount   int
 	GetBoardFunc    func(symbol string) (*api.BoardResponse, error)
+	GetPositionsErr error
 }
 
 func (m *MockKabuClient) GetToken() error {
@@ -56,6 +57,9 @@ func (m *MockKabuClient) CancelOrderContext(ctx context.Context, req api.CancelR
 	return m.CancelOrder(req)
 }
 func (m *MockKabuClient) GetPositions(product api.ProductType) ([]api.Position, error) {
+	if m.GetPositionsErr != nil {
+		return nil, m.GetPositionsErr
+	}
 	return m.Positions, nil
 }
 func (m *MockKabuClient) GetPositionsContext(ctx context.Context, product api.ProductType) ([]api.Position, error) {
@@ -895,6 +899,23 @@ func TestMarketGateway_SendOrder_DifferentSnipersDoNotCollide(t *testing.T) {
 	_, err := gateway.SendOrder(ctx, order.SendOrderInput{Order: ord1Dup, SniperID: "sniper_A"})
 	if !errors.Is(err, order.ErrOrderSkipped) {
 		t.Fatalf("expected ErrOrderSkipped for duplicate sniper_A entry within 1s, got: %v", err)
+	}
+}
+
+func TestMarketGateway_GetPositions_WrapsUnderlyingError(t *testing.T) {
+	sentinel := errors.New("kabu 503 service unavailable")
+	mockClient := &MockKabuClient{
+		GetPositionsErr: sentinel,
+	}
+	gateway := NewMarketGateway(nil, nil)
+	gateway.client = mockClient
+
+	_, err := gateway.GetPositions(context.Background(), order.PRODUCT_MARGIN)
+	if err == nil {
+		t.Fatal("expected error from GetPositions, got nil")
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected GetPositions error to wrap underlying sentinel error, got: %v", err)
 	}
 }
 

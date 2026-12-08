@@ -109,13 +109,26 @@ func (l *CSVLogger) startWriting() {
 		}
 
 		// 板10本の記録（2〜10本目）
+		// 本番の MarketGateway.toTick は SellBoard[0]/BuyBoard[0] に最良気配（Sell1/Buy1）を含む10本を格納するため、
+		// BestAsk/BestBid と重複している場合は index 1..9 (2〜10本目) を出力して段ズレ・10本目欠落を防ぐ。
+		sellOffset := 0
+		if len(t.SellBoard) > 0 && t.BestAsk.Price > 0 &&
+			t.SellBoard[0].Price == t.BestAsk.Price && t.SellBoard[0].Qty == t.BestAsk.Qty {
+			sellOffset = 1
+		}
+		buyOffset := 0
+		if len(t.BuyBoard) > 0 && t.BestBid.Price > 0 &&
+			t.BuyBoard[0].Price == t.BestBid.Price && t.BuyBoard[0].Qty == t.BestBid.Qty {
+			buyOffset = 1
+		}
+
 		for i := 0; i < 9; i++ {
 			askP, askQ, bidP, bidQ := 0.0, 0.0, 0.0, 0.0
-			if i < len(t.SellBoard) {
-				askP, askQ = t.SellBoard[i].Price, t.SellBoard[i].Qty
+			if idx := i + sellOffset; idx < len(t.SellBoard) {
+				askP, askQ = t.SellBoard[idx].Price, t.SellBoard[idx].Qty
 			}
-			if i < len(t.BuyBoard) {
-				bidP, bidQ = t.BuyBoard[i].Price, t.BuyBoard[i].Qty
+			if idx := i + buyOffset; idx < len(t.BuyBoard) {
+				bidP, bidQ = t.BuyBoard[idx].Price, t.BuyBoard[idx].Qty
 			}
 			record = append(record, strconv.FormatFloat(askP, 'f', -1, 64), strconv.FormatFloat(askQ, 'f', -1, 64))
 			record = append(record, strconv.FormatFloat(bidP, 'f', -1, 64), strconv.FormatFloat(bidQ, 'f', -1, 64))

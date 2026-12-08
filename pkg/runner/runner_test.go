@@ -186,3 +186,57 @@ func TestRunBot_BuildEngineFailure(t *testing.T) {
 		t.Fatal("expected RunBot to fail due to API token retrieval failure during engine build")
 	}
 }
+
+func TestRunBot_MalformedOperationsJSONFailsFast(t *testing.T) {
+	tempDir := t.TempDir()
+
+	portfolioPath := filepath.Join(tempDir, "portfolio.json")
+	_ = os.WriteFile(portfolioPath, []byte(`[{"symbol":"7203","enabled":true}]`), 0644)
+
+	// 意図的に不正なJSON（末尾カンマ）を配置
+	operationsPath := filepath.Join(tempDir, "operations.json")
+	_ = os.WriteFile(operationsPath, []byte(`[{"type":"default","id":"op1",}]`), 0644)
+
+	oldPortfolio := os.Getenv("PORTFOLIO_PATH")
+	oldOperations := os.Getenv("OPERATIONS_PATH")
+	os.Setenv("PORTFOLIO_PATH", portfolioPath)
+	os.Setenv("OPERATIONS_PATH", operationsPath)
+	defer func() {
+		os.Setenv("PORTFOLIO_PATH", oldPortfolio)
+		os.Setenv("OPERATIONS_PATH", oldOperations)
+	}()
+
+	err := runner.RunBot()
+	if err == nil {
+		t.Fatal("expected RunBot to fail fast when operations.json has invalid JSON syntax")
+	}
+}
+
+func TestRunBacktest_MalformedOperationsJSONFailsFast(t *testing.T) {
+	tempDir := t.TempDir()
+
+	csvPath := filepath.Join(tempDir, "all_20261208.csv")
+	_ = os.WriteFile(csvPath, []byte("Time,Symbol,Price,TradingVolume,VWAP,BestAskPrice,BestAskQty,BestBidPrice,BestBidQty,CurrentPriceStatus\n"), 0644)
+
+	portfolioPath := filepath.Join(tempDir, "portfolio.json")
+	_ = os.WriteFile(portfolioPath, []byte(`[{"symbol":"7203","enabled":true}]`), 0644)
+
+	operationsPath := filepath.Join(tempDir, "operations.json")
+	_ = os.WriteFile(operationsPath, []byte(`{invalid json`), 0644)
+
+	oldArgs := os.Args
+	defer func() { os.Args = oldArgs }()
+
+	os.Args = []string{
+		"cmd",
+		"-csv", csvPath,
+		"-portfolio", portfolioPath,
+		"-operations", operationsPath,
+	}
+	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+
+	err := runner.RunBacktest()
+	if err == nil {
+		t.Fatal("expected RunBacktest to fail fast when operations.json has invalid JSON syntax")
+	}
+}
