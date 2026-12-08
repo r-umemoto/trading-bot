@@ -205,60 +205,117 @@ def post_to_x(cloudevent):
 
     return "Successfully tweeted", 200
 
+def _to_float(val, default=0.0):
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(val, default=0):
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_signed(val, decimals=2):
+    rounded = round(val, decimals)
+    if rounded == 0:
+        return f"{0.0:.{decimals}f}"
+    sign = "+" if rounded > 0 else ""
+    return f"{sign}{rounded:.{decimals}f}"
+
+
+def _x_weighted_length(text):
+    """X (Twitter) の文字数ウェイトを計算する（ASCII=1, 非ASCII=2, 上限280）。"""
+    return sum(1 if ord(ch) < 128 else 2 for ch in text)
+
+
+def _truncate_to_x_limit(text, max_weight=270):
+    if _x_weighted_length(text) <= max_weight:
+        return text
+    out = []
+    weight = 0
+    ellipsis = "..."
+    limit = max_weight - len(ellipsis)
+    for ch in text:
+        w = 1 if ord(ch) < 128 else 2
+        if weight + w > limit:
+            break
+        out.append(ch)
+        weight += w
+    return "".join(out) + ellipsis
+
+
+def _format_ratio(val):
+    if val >= 99.9:
+        return "∞"
+    return f"{val:.2f}"
+
+
 def generate_tweet(daily_report):
     total = daily_report.get("total", {})
-    total_pnl = total.get("total_pnl", 0.0) if isinstance(total, dict) else 0.0
-    
+    if not isinstance(total, dict):
+        total = {}
+
+    total_pnl = _to_float(total.get("total_pnl", 0.0))
+    trades = _to_int(total.get("trades", 0))
+    wins = _to_int(total.get("wins", 0))
+    losses = _to_int(total.get("losses", 0))
+    draws = _to_int(total.get("draws", 0))
+
     sign = "+" if total_pnl >= 0 else ""
-    
-    # 140文字制限（全角）を確実にクリアするための超コンパクト＆リッチな設計
-    tweet = f"💰本日の合計損益: {sign}{total_pnl:,.0f}円\n\n"
-    
-    # 有効な戦略データを抽出
-    valid_strats = []
-    strats = daily_report.get("strats", [])
-    if isinstance(strats, list):
-        for strat in strats:
-            if not isinstance(strat, dict):
-                continue
-            valid_strats.append({
-                "name": strat.get("name", "Unknown"),
-                "total_pnl": float(strat.get("total_pnl", 0.0))
-            })
-            
-    strats_parts = []
-    if valid_strats:
-        # 損益の低い順（昇順）にソート
-        sorted_strats = sorted(valid_strats, key=lambda x: x["total_pnl"])
-        
-        # 1つの戦略しかない場合はそのままだす
-        if len(sorted_strats) == 1:
-            strat = sorted_strats[0]
-            pnl_sign = "+" if strat["total_pnl"] >= 0 else ""
-            strats_parts.append(f"・{strat['name']}: {pnl_sign}{strat['total_pnl']:,.0f}円")
-        else:
-            worst = sorted_strats[0]
-            best = sorted_strats[-1]
-            
-            pnl_sign_best = "+" if best["total_pnl"] >= 0 else ""
-            pnl_sign_worst = "+" if worst["total_pnl"] >= 0 else ""
-            
-            strats_parts.append(f"🏆ベスト: {best['name']} ({pnl_sign_best}{best['total_pnl']:,.0f}円)")
-            strats_parts.append(f"📉ワースト: {worst['name']} ({pnl_sign_worst}{worst['total_pnl']:,.0f}円)")
-            
-    if strats_parts:
-        tweet += "📊ハイライト:\n" + "\n".join(strats_parts) + "\n\n"
-        
-    tweet += "#シストレ #自動売買"
-    
-    # 万が一135文字を超えていた場合のセーフティ
-    if len(tweet) > 135:
+    if trades > 0:
+        record = f"{trades}戦 {wins}勝{losses}敗"
+        if draws > 0:
+            record += f"{draws}分"
+        header = f"💰本日損益: {sign}{total_pnl:,.0f}円 ({record})"
+    else:
+        header = f"💰本日損益: {sign}{total_pnl:,.0f}円 (取引なし)"
+
+    lines = [header]
+
+    execution = daily_report.get("execution")
+    if isinstance(execution, dict) and (_to_int(execution.get("fills", 0)) > 0 or _to_int(execution.get("completed_trades", 0)) > 0):
+        pf = _to_float(execution.get("profit_factor", 0.0))
+        rr = _to_float(execution.get("payoff_ratio", 0.0))
+        edge_bps = _to_float(execution.get("edge_bps", 0.0))
+
+        slip_med = _to_float(execution.get("slippage_median_bps", 0.0))
+        slip_avg = _to_float(execution.get("slippage_avg_bps", 0.0))
+        lat_med = _to_float(execution.get("latency_median_ms", 0.0))
+        lat_avg = _to_float(execution.get("latency_avg_ms", 0.0))
+
+        lines.append("")
+        lines.append("📈エッジ")
+        lines.append(
+            f"PF {_format_ratio(pf)} / RR {_format_ratio(rr)} / 期待値 {_format_signed(edge_bps, 1)}bps"
+        )
+        lines.append("")
+        lines.append("⚡執行品質")
+        lines.append(
+            f"スリッページ: 中央値 {_format_signed(slip_med, 2)} / 平均 {_format_signed(slip_avg, 2)}bps"
+        )
+        lines.append(f"レイテンシ: 中央値 {lat_med:.0f} / 平均 {lat_avg:.0f}ms")
+
+    lines.append("")
+    lines.append("#シストレ #自動売買")
+
+    tweet = "\n".join(lines)
+
+    # X (Twitter) の280ウェイト制限を確実にクリアするためのセーフティ（余裕をもって270）
+    if _x_weighted_length(tweet) > 270:
         tweet_no_hash = tweet.split("#")[0].strip()
-        if len(tweet_no_hash) <= 135:
+        if _x_weighted_length(tweet_no_hash) <= 270:
             tweet = tweet_no_hash
         else:
-            tweet = tweet_no_hash[:130] + "..."
-            
+            tweet = _truncate_to_x_limit(tweet_no_hash, 270)
+
     return tweet
 
 
