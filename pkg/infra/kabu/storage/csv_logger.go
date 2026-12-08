@@ -110,14 +110,17 @@ func (l *CSVLogger) startWriting() {
 
 		// 板10本の記録（2〜10本目）
 		// 本番の MarketGateway.toTick は SellBoard[0]/BuyBoard[0] に最良気配（Sell1/Buy1）を含む10本を格納するため、
-		// BestAsk/BestBid と重複している場合は index 1..9 (2〜10本目) を出力して段ズレ・10本目欠落を防ぐ。
+		// BestAsk/BestBid と重複している場合（寄前・ストップ高安等で Price==0 かつ 10本配列のケース含む）は
+		// index 1..9 (2〜10本目) を出力して段ズレ・10本目欠落を防ぐ。
 		sellOffset := 0
-		if len(t.SellBoard) > 0 && t.BestAsk.Price > 0 &&
+		if len(t.SellBoard) > 0 &&
+			(t.BestAsk.Price > 0 || t.BestAsk.Qty > 0 || len(t.SellBoard) >= 10) &&
 			t.SellBoard[0].Price == t.BestAsk.Price && t.SellBoard[0].Qty == t.BestAsk.Qty {
 			sellOffset = 1
 		}
 		buyOffset := 0
-		if len(t.BuyBoard) > 0 && t.BestBid.Price > 0 &&
+		if len(t.BuyBoard) > 0 &&
+			(t.BestBid.Price > 0 || t.BestBid.Qty > 0 || len(t.BuyBoard) >= 10) &&
 			t.BuyBoard[0].Price == t.BestBid.Price && t.BuyBoard[0].Qty == t.BestBid.Qty {
 			buyOffset = 1
 		}

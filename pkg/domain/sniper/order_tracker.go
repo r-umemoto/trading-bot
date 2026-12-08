@@ -243,6 +243,9 @@ func (ot *OrderTracker) Update(report order.Orders, detail symbol.Symbol, now ti
 							)
 							matchedChild.BypassTransition(ext.Status(), order.STATE_ACTIVE)
 							ot.activeOrders[sniperID] = append(ot.activeOrders[sniperID], matchedChild)
+							if ot.positions != nil && matchedChild.CashMargin == order.CASH_MARGIN_MARGIN_EXIT && matchedChild.Request != nil && len(matchedChild.Request.ClosePositions) > 0 {
+								_ = ot.positions.LockPositions(matchedChild.ID, matchedChild.Request.ClosePositions)
+							}
 							orders = ot.activeOrders[sniperID]
 
 							o.IfDone.OrderQty -= ext.OrderQty

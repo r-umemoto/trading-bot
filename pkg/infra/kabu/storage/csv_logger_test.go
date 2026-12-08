@@ -275,3 +275,53 @@ func TestCSVLogger_FullTenLevelBoard_NoBestQuoteDuplication(t *testing.T) {
 		t.Fatalf("expected Ask10/Bid10 to be level 10, got %v", rec[41:45])
 	}
 }
+
+func TestCSVLogger_PreOpenZeroBestQuote_TenLevelBoardNoShift(t *testing.T) {
+	tempDir := t.TempDir()
+	logger, err := storage.NewCSVLogger("5016", "20261209", tempDir)
+	if err != nil {
+		t.Fatalf("failed to create CSVLogger: %v", err)
+	}
+
+	// 寄前・ストップ高安のように Sell1/Buy1 が Price=0 かつ 2〜10本目に指値が入っている10本板
+	sellBoard := make([]tick.Quote, 10)
+	buyBoard := make([]tick.Quote, 10)
+	sellBoard[0] = tick.Quote{Price: 0, Qty: 0}
+	buyBoard[0] = tick.Quote{Price: 0, Qty: 0}
+	for i := 1; i < 10; i++ {
+		sellBoard[i] = tick.Quote{Price: 2000 + float64(i), Qty: float64(i * 100)}
+		buyBoard[i] = tick.Quote{Price: 2000 - float64(i), Qty: float64(i * 1000)}
+	}
+
+	logger.Log(tick.Tick{
+		Symbol:           "5016",
+		Price:            0,
+		CurrentPriceTime: time.Date(2026, 12, 9, 8, 55, 0, 0, time.Local),
+		BestAsk:          tick.FirstQuote{Price: 0, Qty: 0},
+		BestBid:          tick.FirstQuote{Price: 0, Qty: 0},
+		SellBoard:        sellBoard,
+		BuyBoard:         buyBoard,
+	})
+	logger.Close()
+
+	file, err := os.Open(filepath.Join(tempDir, "5016_20261209.csv"))
+	if err != nil {
+		t.Fatalf("failed to open CSV: %v", err)
+	}
+	defer file.Close()
+
+	records, err := csv.NewReader(file).ReadAll()
+	if err != nil {
+		t.Fatalf("failed to read CSV: %v", err)
+	}
+	rec := records[1]
+
+	// Ask2/Bid2 に 2本目（2001/100, 1999/1000）がズレずに記録されていること
+	if rec[9] != "2001" || rec[10] != "100" || rec[11] != "1999" || rec[12] != "1000" {
+		t.Fatalf("expected Ask2/Bid2 to be level 2 even when BestAsk/BestBid is 0, got %v", rec[9:13])
+	}
+	// Ask10/Bid10 に 10本目（2009/900, 1991/9000）が欠落せず記録されていること
+	if rec[41] != "2009" || rec[42] != "900" || rec[43] != "1991" || rec[44] != "9000" {
+		t.Fatalf("expected Ask10/Bid10 to be level 10, got %v", rec[41:45])
+	}
+}
