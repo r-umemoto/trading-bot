@@ -26,12 +26,16 @@ type Sender interface {
 	CancelOrderRaw(ctx context.Context, orderID string) error
 }
 
+const defaultDispatchMinInterval = 100 * time.Millisecond // 秒間10発注制限
+
 // OrderDispatcher は秒間発注制限を維持しながら優先度順に発注を配信するインフラ層の門番です
 type OrderDispatcher struct {
 	sender        Sender
 	pendingJobs   []*OrderJob
 	inFlightKeys  map[string]time.Time
 	completedKeys map[string]time.Time
+	notifyCh      chan struct{}
+	minInterval   time.Duration
 	jobMu         sync.Mutex
 }
 
@@ -41,6 +45,8 @@ func NewOrderDispatcher(sender Sender) *OrderDispatcher {
 		pendingJobs:   make([]*OrderJob, 0),
 		inFlightKeys:  make(map[string]time.Time),
 		completedKeys: make(map[string]time.Time),
+		notifyCh:      make(chan struct{}, 1),
+		minInterval:   defaultDispatchMinInterval,
 	}
 }
 
@@ -126,15 +132,78 @@ func (d *OrderDispatcher) Submit(jobID string, symbol string, ord *order.Order, 
 		RequestedAt: requestedAt,
 		ResultChan:  resCh,
 	})
+	if d.notifyCh != nil {
+		select {
+		case d.notifyCh <- struct{}{}:
+		default:
+		}
+	}
 	return resCh
 }
 
+func (d *OrderDispatcher) hasPendingJobs() bool {
+	d.jobMu.Lock()
+	defer d.jobMu.Unlock()
+	return len(d.pendingJobs) > 0
+}
+
 func (d *OrderDispatcher) dispatchWorker(ctx context.Context) {
-	ticker := time.NewTicker(100 * time.Millisecond) // 秒間10発注制限
-	defer ticker.Stop()
+	minInterval := d.minInterval
+	if minInterval <= 0 {
+		minInterval = defaultDispatchMinInterval
+	}
 
 	cleanupTicker := time.NewTicker(10 * time.Second)
 	defer cleanupTicker.Stop()
+
+	var (
+		lastDispatch time.Time
+		paceTimer    *time.Timer
+		paceCh       <-chan time.Time
+	)
+	stopPaceTimer := func() {
+		if paceTimer != nil {
+			if !paceTimer.Stop() {
+				select {
+				case <-paceTimer.C:
+				default:
+				}
+			}
+			paceTimer = nil
+			paceCh = nil
+		}
+	}
+	defer stopPaceTimer()
+
+	armPaceTimer := func(wait time.Duration) {
+		stopPaceTimer()
+		paceTimer = time.NewTimer(wait)
+		paceCh = paceTimer.C
+	}
+
+	tryDispatch := func() {
+		if !d.hasPendingJobs() {
+			return
+		}
+		if !lastDispatch.IsZero() {
+			if elapsed := time.Since(lastDispatch); elapsed < minInterval {
+				armPaceTimer(minInterval - elapsed)
+				return
+			}
+		}
+		job := d.pickBestJob()
+		if job == nil {
+			return
+		}
+		lastDispatch = time.Now()
+		go d.executeJob(ctx, job)
+		if d.hasPendingJobs() {
+			armPaceTimer(minInterval)
+		}
+	}
+
+	// Start 前に既に積まれていたジョブがあれば即座に処理する
+	tryDispatch()
 
 	for {
 		select {
@@ -142,11 +211,12 @@ func (d *OrderDispatcher) dispatchWorker(ctx context.Context) {
 			return
 		case now := <-cleanupTicker.C:
 			d.cleanupStaleKeys(now)
-		case <-ticker.C:
-			job := d.pickBestJob()
-			if job != nil {
-				go d.executeJob(ctx, job)
-			}
+		case <-d.notifyCh:
+			tryDispatch()
+		case <-paceCh:
+			paceTimer = nil
+			paceCh = nil
+			tryDispatch()
 		}
 	}
 }

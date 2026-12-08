@@ -405,3 +405,38 @@ func TestOrderDispatcher_DoesNotMutateCallerOrderPointer(t *testing.T) {
 	}
 }
 
+func TestOrderDispatcher_ImmediateDispatchAndRateLimitPacing(t *testing.T) {
+	sender := &MockSender{}
+	dispatcher := NewOrderDispatcher(sender)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dispatcher.Start(ctx)
+
+	// アイドル状態からの初回発注は 100ms チッカーを待たずに即時発火すること
+	start := time.Now()
+	ord1 := order.NewOrder("loc-fast-1", "7203", order.ACTION_BUY, 2500, 100)
+	ch1 := dispatcher.Submit("entry_fast_1", ord1.Symbol, ord1, "", 10)
+	res1 := <-ch1
+	if res1.Error != nil {
+		t.Fatalf("first order failed: %v", res1.Error)
+	}
+	firstLatency := time.Since(start)
+	if firstLatency >= 50*time.Millisecond {
+		t.Errorf("expected immediate dispatch on idle dispatcher (<50ms), took %v", firstLatency)
+	}
+
+	// 直後に2件目を投入した場合は秒間10発注制限（100ms間隔）が維持されること
+	secondStart := time.Now()
+	ord2 := order.NewOrder("loc-fast-2", "7203", order.ACTION_BUY, 2500, 100)
+	ch2 := dispatcher.Submit("entry_fast_2", ord2.Symbol, ord2, "", 10)
+	res2 := <-ch2
+	if res2.Error != nil {
+		t.Fatalf("second order failed: %v", res2.Error)
+	}
+	secondGap := time.Since(secondStart)
+	if secondGap < 80*time.Millisecond {
+		t.Errorf("expected rate-limit pacing (>=80ms) for back-to-back order, got %v", secondGap)
+	}
+}
+
