@@ -100,7 +100,12 @@ func (e *KabuAPIError) IsClientError() bool {
 
 // IsRejected returns true if this error represents a definitive reject.
 // Implements domain.RejectError.
+// HTTP 429 (レート制限) および HTTP 401 (認証トークン失効) は一時的・再試行可能エラーのため
+// 確定拒絶とはせず、FailSendingOrder（墓標退避＋クールダウン）へフォールバックさせる。
 func (e *KabuAPIError) IsRejected() bool {
+	if e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusUnauthorized {
+		return false
+	}
 	return e.IsClientError()
 }
 

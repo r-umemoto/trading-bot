@@ -331,6 +331,7 @@ func TestPositionTracker_ReducePositions_SkipFIFOSignaled(t *testing.T) {
 
 func TestPositionTracker_Reconcile(t *testing.T) {
 	pt := sniper.NewPositionTracker(nil)
+	pt.SetReconcileGracePeriod(0) // ゴースト即時消去ケースを検証するため猶予期間を0に設定
 
 	// 初期状態: メモリ上に buy-1 (100株) と ghost-1 (50株) が存在
 	pt.ApplyExecution("test-sniper", "7201", order.Execution{
@@ -566,5 +567,91 @@ func TestPositionTracker_GetCopy_DeepCopiesLocks(t *testing.T) {
 	}
 	if _, exists := cp2[0].Locks["injected"]; exists {
 		t.Errorf("injected key leaked into internal Locks map")
+	}
+}
+
+func TestPositionTracker_Reconcile_PreservesRecentlyAddedPosition(t *testing.T) {
+	pt := sniper.NewPositionTracker(nil)
+	pt.SetReconcileGracePeriod(5 * time.Second)
+
+	// 取引所の /positions スナップショット取得中に約定が反映された直後の建玉を模擬
+	pt.ApplyExecution("sniper-1", "7203", order.Execution{
+		ID:            "fresh-exec-1",
+		Qty:           100,
+		Price:         2000,
+		ExecutionTime: time.Now(),
+	}, order.ACTION_BUY, nil, nil)
+
+	// 古いスナップショット（空の建玉一覧）で Reconcile が走っても、猶予期間内なので誤消去されないこと
+	pt.Reconcile("7203", nil)
+
+	positions := pt.GetCopy()
+	if len(positions) != 1 || positions[0].ExecutionID != "fresh-exec-1" || positions[0].LeavesQty != 100 {
+		t.Fatalf("expected fresh position to be preserved during grace period, got %+v", positions)
+	}
+}
+
+func TestPositionTracker_Reconcile_DoesNotOverwriteOrDeleteLockedPosition(t *testing.T) {
+	pt := sniper.NewPositionTracker(nil)
+	pt.SetReconcileGracePeriod(0)
+
+	// 200株の建玉を作成し、返済注文 exit-ord-1 で全量ロック
+	pt.ApplyExecution("sniper-1", "7203", order.Execution{
+		ID:            "locked-hold-1",
+		Qty:           200,
+		Price:         2000,
+		ExecutionTime: time.Now().Add(-1 * time.Minute),
+	}, order.ACTION_BUY, nil, nil)
+	if err := pt.LockPositions("exit-ord-1", []order.ClosePosition{{HoldID: "locked-hold-1", Qty: 200}}); err != nil {
+		t.Fatalf("LockPositions failed: %v", err)
+	}
+
+	// ケース1: OrderTracker.Update より先に /positions が部分約定後の 100株 を返してきた場合
+	// ロック中のため LeavesQty は 200 のまま維持され、後続の ApplyExecution で二重減算されないこと
+	pt.Reconcile("7203", []position.Position{
+		{
+			ExecutionID: "locked-hold-1",
+			Symbol:      "7203",
+			Action:      order.ACTION_BUY,
+			LeavesQty:   100,
+			HoldQty:     100,
+			Price:       2000,
+		},
+	})
+	pos := pt.GetCopy()
+	if len(pos) != 1 || pos[0].LeavesQty != 200 {
+		t.Fatalf("expected locked position LeavesQty to remain 200 before OrderTracker applies partial fill, got %+v", pos)
+	}
+
+	// 後続の OrderTracker.Update が 100株 の部分約定を適用 -> 正確に 100株 残ること（0にならないこと）
+	exitOrd := order.NewOrder("exit-ord-1", "7203", order.ACTION_SELL, 2010, 200)
+	exitOrd.CashMargin = order.CASH_MARGIN_MARGIN_EXIT
+	exitOrd.Request = &order.OrderRequest{
+		ClosePositions: []order.ClosePosition{{HoldID: "locked-hold-1", Qty: 200}},
+	}
+	pt.ApplyExecution("sniper-1", "7203", order.Execution{
+		ID:            "exit-part-1",
+		Qty:           100,
+		Price:         2010,
+		ExecutionTime: time.Now(),
+	}, order.ACTION_SELL, exitOrd, nil)
+
+	pos = pt.GetCopy()
+	if len(pos) != 1 || pos[0].LeavesQty != 100 {
+		t.Fatalf("expected 100 shares remaining after partial fill without double reduction, got %+v", pos)
+	}
+
+	// ケース2: 全約定して取引所から建玉が消えた直後でも、ロックが残っている間は PnL 計上前に消去しないこと
+	pt.Reconcile("7203", nil)
+	pos = pt.GetCopy()
+	if len(pos) != 1 || pos[0].ExecutionID != "locked-hold-1" {
+		t.Fatalf("expected locked position to be preserved until exit execution unlocks it, got %+v", pos)
+	}
+
+	// ロック解除後に取引所に存在しなければ正常にゴースト消去されること
+	pt.UnlockPositions("exit-ord-1")
+	pt.Reconcile("7203", nil)
+	if got := pt.GetCopy(); len(got) != 0 {
+		t.Fatalf("expected unlocked ghost position to be cleared, got %+v", got)
 	}
 }

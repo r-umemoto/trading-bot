@@ -1498,3 +1498,54 @@ func TestSniperNest_CancelOpposingEntry_ByOrderActionNotSniperID(t *testing.T) {
 		t.Fatalf("expected CancelBullet for alpha_bot_7203/sell-entry-1, got %+v", actions[0])
 	}
 }
+
+type testRejectError struct {
+	posMissing bool
+}
+
+func (e testRejectError) Error() string           { return "test reject" }
+func (e testRejectError) IsRejected() bool        { return true }
+func (e testRejectError) IsPositionMissing() bool { return e.posMissing }
+
+func TestSniperNest_HandleOrderRejection_TriggersExitCooldown(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	strat := &controllableStrategy{target: strategy.TargetPosition{Qty: 0, OrderType: order.ORDER_TYPE_MARKET, Reason: "EXIT"}}
+	s := NewSniper("sniper-1", sym, strat, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("7203", sym, []*Sniper{s}, nil)
+
+	// 100株のロング建玉を保有
+	baseTime := time.Date(2026, 12, 8, 9, 30, 0, 0, time.UTC)
+	nest.positions.ApplyExecution("sniper-1", "7203", order.Execution{
+		ID:            "hold-1",
+		Price:         2000,
+		Qty:           100,
+		ExecutionTime: baseTime.Add(-10 * time.Second),
+	}, order.ACTION_BUY, nil, nil)
+
+	// 初回Tickで返済注文が発行される
+	acts := nest.HandleTick(tick.Tick{Symbol: "7203", Price: 2010, CurrentPriceTime: baseTime})
+	if len(acts) != 1 {
+		t.Fatalf("expected 1 exit action, got %d", len(acts))
+	}
+	exitOrd := acts[0].Bullet.(OrderBullet).Order
+
+	// HTTP 400 (Code 8 以外: 例 建玉拘束解除待ち 1009001) による拒絶を通知
+	nest.HandleOrderRejection("sniper-1", exitOrd, testRejectError{posMissing: false})
+
+	// 建玉は削除されずに残っていること
+	if got := nest.HoldQty("sniper-1"); got != 100 {
+		t.Fatalf("expected position to remain 100 on non-Code8 reject, got %f", got)
+	}
+
+	// 100ms後の次Tickでは1秒クールダウン中のため返済注文を連射しないこと
+	actsSoon := nest.HandleTick(tick.Tick{Symbol: "7203", Price: 2010, CurrentPriceTime: baseTime.Add(100 * time.Millisecond)})
+	if len(actsSoon) != 0 {
+		t.Fatalf("expected 0 actions during 1s exit cooldown, got %+v", actsSoon)
+	}
+
+	// 1.1秒後にはクールダウン解除され、再度返済注文が発行されること
+	actsAfter := nest.HandleTick(tick.Tick{Symbol: "7203", Price: 2010, CurrentPriceTime: baseTime.Add(1100 * time.Millisecond)})
+	if len(actsAfter) != 1 {
+		t.Fatalf("expected 1 exit action after cooldown elapsed, got %d", len(actsAfter))
+	}
+}
