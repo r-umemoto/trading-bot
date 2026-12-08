@@ -655,3 +655,32 @@ func TestPositionTracker_Reconcile_DoesNotOverwriteOrDeleteLockedPosition(t *tes
 		t.Fatalf("expected unlocked ghost position to be cleared, got %+v", got)
 	}
 }
+
+func TestPositionTracker_Reconcile_ClearsStaleLockedGhostAfterProtectPeriod(t *testing.T) {
+	pt := sniper.NewPositionTracker(nil)
+	pt.SetReconcileGracePeriod(0)
+	pt.SetReconcileLockProtectPeriod(20 * time.Millisecond)
+
+	pt.ApplyExecution("sniper-1", "7203", order.Execution{
+		ID:            "stale-lock-hold",
+		Qty:           100,
+		Price:         2000,
+		ExecutionTime: time.Now().Add(-1 * time.Minute),
+	}, order.ACTION_BUY, nil, nil)
+	if err := pt.LockPositions("stuck-exit-ord", []order.ClosePosition{{HoldID: "stale-lock-hold", Qty: 100}}); err != nil {
+		t.Fatalf("LockPositions failed: %v", err)
+	}
+
+	// 保護期間内は保持される
+	pt.Reconcile("7203", nil)
+	if got := pt.GetCopy(); len(got) != 1 {
+		t.Fatalf("expected locked position to be protected initially, got %d", len(got))
+	}
+
+	// 保護上限時間超過後は残留ロックによる永久ゴースト化を防いで自動消去されること
+	time.Sleep(30 * time.Millisecond)
+	pt.Reconcile("7203", nil)
+	if got := pt.GetCopy(); len(got) != 0 {
+		t.Fatalf("expected stale locked ghost position to be cleared after protect period, got %+v", got)
+	}
+}

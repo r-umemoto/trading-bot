@@ -387,7 +387,7 @@ func TestMarketGateway_StartWebSocketLoop(t *testing.T) {
 	}
 
 	// startWebSocketLoop を非同期起動
-	gateway.startWebSocketLoop(ctx)
+	gateway.startWebSocketLoop(ctx, nil)
 
 	// 3. 通常の WebSocket 受信テスト
 	// ダミー価格データをプッシュ

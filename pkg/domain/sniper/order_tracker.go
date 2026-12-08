@@ -522,11 +522,25 @@ func (ot *OrderTracker) Update(report order.Orders, detail symbol.Symbol, now ti
 
 // PrepareActiveOrders filters completed orders and promotes IFD child orders.
 func (ot *OrderTracker) PrepareActiveOrders(sniperID string) []*order.Order {
-	orders := ot.activeOrders[sniperID]
-	aos := order.ActiveOrders(orders)
+	prev := ot.activeOrders[sniperID]
+	aos := order.ActiveOrders(prev)
 	aos.Prepare()
-	ot.activeOrders[sniperID] = []*order.Order(aos)
-	return []*order.Order(aos)
+	next := []*order.Order(aos)
+	if ot.positions != nil && len(prev) > 0 {
+		remaining := make(map[string]bool, len(next))
+		for _, o := range next {
+			if o != nil {
+				remaining[o.ID] = true
+			}
+		}
+		for _, old := range prev {
+			if old != nil && !remaining[old.ID] {
+				ot.positions.UnlockPositions(old.ID)
+			}
+		}
+	}
+	ot.activeOrders[sniperID] = next
+	return next
 }
 
 // GetInflightStats aggregates and categorizes active orders for a sniper.

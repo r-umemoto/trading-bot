@@ -1549,3 +1549,34 @@ func TestSniperNest_HandleOrderRejection_TriggersExitCooldown(t *testing.T) {
 		t.Fatalf("expected 1 exit action after cooldown elapsed, got %d", len(actsAfter))
 	}
 }
+
+func TestSniperNest_UpdateOrders_UsesWallClockByDefaultEvenWithStaleTick(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	strat := &controllableStrategy{target: strategy.TargetPosition{Qty: 0}}
+	s := NewSniper("sniper-1", sym, strat, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("7203", sym, []*Sniper{s}, nil)
+
+	// 5分前の古いTickしか来ていない閑散銘柄を模擬
+	nest.PrepareObservation("sniper-1", tick.Tick{
+		Symbol:           "7203",
+		Price:            2000,
+		CurrentPriceTime: time.Now().Add(-5 * time.Minute),
+	})
+
+	// ローカル注文を追加し、直近の実時刻で取引所に受け付けられたAPI注文レポートを投入
+	localOrd := order.NewOrder("local-stale-1", "7203", order.ACTION_BUY, 2000, 100)
+	localOrd.ToPending()
+	nest.AddOrder("sniper-1", localOrd)
+
+	apiOrd := order.NewOrder("server-live-1", "7203", order.ACTION_BUY, 2000, 100)
+	apiOrd.BypassTransition(order.ORDER_STATUS_WAITING, order.STATE_ACTIVE)
+	apiOrd.CreatedAt = time.Now()
+
+	// デフォルト時計（本番）は time.Now() を使うため、lastTickTime が5分前でも正しくID解決されること
+	nest.UpdateOrders(order.Orders{Orders: []order.Order{*apiOrd}})
+
+	active := nest.GetActiveOrders()
+	if len(active) != 1 || active[0].ID != "server-live-1" {
+		t.Fatalf("expected local order ID to be resolved to server-live-1 even with stale lastTickTime, got %+v", active)
+	}
+}

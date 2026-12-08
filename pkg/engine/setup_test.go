@@ -98,3 +98,19 @@ func TestBuildEngine_UnsupportedBroker(t *testing.T) {
 		t.Fatal("expected BuildEngine to fail for unsupported broker")
 	}
 }
+
+func TestBuildWebSocketURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"http://localhost:18080/kabusapi", "ws://localhost:18080/kabusapi/websocket"},
+		{"http://localhost:18080/kabusapi/", "ws://localhost:18080/kabusapi/websocket"},
+		{"https://example.com/kabusapi/", "wss://example.com/kabusapi/websocket"},
+	}
+	for _, tc := range cases {
+		if got := engine.BuildWebSocketURL(tc.in); got != tc.want {
+			t.Errorf("BuildWebSocketURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

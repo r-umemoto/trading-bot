@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/r-umemoto/trading-bot/pkg/domain/service"
 )
@@ -31,19 +32,25 @@ func (rp *ReportPresenter) PrintPerformanceReport(report *service.PerformanceRep
 	fmt.Println("\n=== 1. 全体成績 (Total Performance) ===")
 	printPerf("Total", report.Total)
 
-	fmt.Println("\n=== 2. 銘柄別成績 (Performance by Symbol) ===")
-	for _, p := range report.Symbols {
-		printPerf(p.Name, p)
+	printSorted := func(m map[string]*service.AggregatedPerformance) {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			p := m[k]
+			printPerf(p.Name, p)
+		}
 	}
+
+	fmt.Println("\n=== 2. 銘柄別成績 (Performance by Symbol) ===")
+	printSorted(report.Symbols)
 
 	fmt.Println("\n=== 3. ストラテジー別成績 (Performance by Strategy) ===")
-	for _, p := range report.Strats {
-		printPerf(p.Name, p)
-	}
+	printSorted(report.Strats)
 
 	fmt.Println("\n=== 4. 銘柄 × ストラテジー相性 (Performance by Symbol + Strategy) ===")
-	for _, p := range report.Combined {
-		printPerf(p.Name, p)
-	}
+	printSorted(report.Combined)
 	fmt.Println("=============================================")
 }

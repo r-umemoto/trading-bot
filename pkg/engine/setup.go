@@ -44,6 +44,10 @@ func BuildEngine(ctx context.Context, cfg *config.AppConfig, targets []portfolio
 	if err != nil {
 		return nil, fmt.Errorf("スナイパーの配備に失敗: %w", err)
 	}
+	// Gateway が内部に保持する CSVLogger 等もシャットダウン完了時に確実にフラッシュ・クローズする
+	if closer, ok := gateway.(interface{ Close() }); ok {
+		cleanups = append(cleanups, closer.Close)
+	}
 
 	// 4. 作戦（Operation）の構築
 	operations := buildOperationsFromConfigs(gateway.DataPool(), snipers, opTargets)
@@ -279,13 +283,26 @@ func buildInfrastructure(cfg *config.AppConfig) (market.MarketGateway, error) {
 		return nil, fmt.Errorf("トークン取得エラー: %w", err)
 	}
 
-	wsURL := strings.Replace(cfg.Kabu.APIURL, "http://", "ws://", 1) + "/websocket"
+	wsURL := BuildWebSocketURL(cfg.Kabu.APIURL)
 	wsClient := api.NewWSClient(wsURL)
 
 	// 統合された KabuMarket を生成
 	marketGateway := kabu.NewMarketGateway(client, wsClient)
 
 	return marketGateway, nil
+}
+
+// BuildWebSocketURL は REST API のベース URL から WebSocket エンドポイント URL を構築します。
+func BuildWebSocketURL(apiURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	switch {
+	case strings.HasPrefix(trimmed, "https://"):
+		return "wss://" + strings.TrimPrefix(trimmed, "https://") + "/websocket"
+	case strings.HasPrefix(trimmed, "http://"):
+		return "ws://" + strings.TrimPrefix(trimmed, "http://") + "/websocket"
+	default:
+		return trimmed + "/websocket"
+	}
 }
 
 func deploySnipers(watchList []symbol.WatchTarget, dataPool tick.DataPool) ([]*sniper.Sniper, []func(), error) {

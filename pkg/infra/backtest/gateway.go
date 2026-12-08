@@ -121,6 +121,11 @@ func (g *SyncBacktestGateway) SetTime(t time.Time) {
 	g.currentTime = t
 }
 
+// CurrentTime はバックテストの現在のシミュレーション時刻を返します。
+func (g *SyncBacktestGateway) CurrentTime() time.Time {
+	return g.currentTime
+}
+
 func (g *SyncBacktestGateway) TickCh() chan tick.Tick {
 	return g.tickCh
 }

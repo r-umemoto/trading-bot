@@ -9,26 +9,33 @@ import (
 	"github.com/r-umemoto/trading-bot/pkg/domain/position"
 )
 
-const defaultReconcileGracePeriod = 5 * time.Second
+const (
+	defaultReconcileGracePeriod       = 5 * time.Second
+	defaultReconcileLockProtectPeriod = 30 * time.Second
+)
 
 // PositionTracker tracks physical positions, close matching, and PnL for a symbol.
 // It acts as a thread-safe repository and domain service managing a unified position pool for the nest.
 type PositionTracker struct {
-	mu                   sync.RWMutex
-	positions            position.Positions
-	addedAt              map[string]time.Time
-	reconcileGracePeriod time.Duration
-	nowFunc              func() time.Time
-	logger               *slog.Logger
+	mu                         sync.RWMutex
+	positions                  position.Positions
+	addedAt                    map[string]time.Time
+	lockedAt                   map[string]time.Time // Key: OrderID -> ロック取得時刻
+	reconcileGracePeriod       time.Duration
+	reconcileLockProtectPeriod time.Duration
+	nowFunc                    func() time.Time
+	logger                     *slog.Logger
 }
 
 func NewPositionTracker(logger *slog.Logger) *PositionTracker {
 	return &PositionTracker{
-		positions:            make(position.Positions, 0),
-		addedAt:              make(map[string]time.Time),
-		reconcileGracePeriod: defaultReconcileGracePeriod,
-		nowFunc:              time.Now,
-		logger:               logger,
+		positions:                  make(position.Positions, 0),
+		addedAt:                    make(map[string]time.Time),
+		lockedAt:                   make(map[string]time.Time),
+		reconcileGracePeriod:       defaultReconcileGracePeriod,
+		reconcileLockProtectPeriod: defaultReconcileLockProtectPeriod,
+		nowFunc:                    time.Now,
+		logger:                     logger,
 	}
 }
 
@@ -37,6 +44,29 @@ func (pt *PositionTracker) SetReconcileGracePeriod(d time.Duration) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	pt.reconcileGracePeriod = d
+}
+
+// SetReconcileLockProtectPeriod はロック中建玉を Reconcile で保護する上限時間を設定します。
+func (pt *PositionTracker) SetReconcileLockProtectPeriod(d time.Duration) {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	pt.reconcileLockProtectPeriod = d
+}
+
+func (pt *PositionTracker) hasFreshLockLocked(p position.Position, now time.Time) bool {
+	if len(p.Locks) == 0 {
+		return false
+	}
+	if pt.reconcileLockProtectPeriod <= 0 {
+		return true
+	}
+	for ordID := range p.Locks {
+		ts, ok := pt.lockedAt[ordID]
+		if !ok || now.Sub(ts) < pt.reconcileLockProtectPeriod {
+			return true
+		}
+	}
+	return false
 }
 
 func (pt *PositionTracker) now() time.Time {
@@ -213,6 +243,12 @@ func (pt *PositionTracker) LockPositions(orderID string, closePositions []order.
 			return err
 		}
 	}
+	if len(closePositions) > 0 {
+		if pt.lockedAt == nil {
+			pt.lockedAt = make(map[string]time.Time)
+		}
+		pt.lockedAt[orderID] = pt.now()
+	}
 	return nil
 }
 
@@ -220,12 +256,19 @@ func (pt *PositionTracker) UnlockPositions(orderID string) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	pt.positions.Unlock(orderID)
+	delete(pt.lockedAt, orderID)
 }
 
 func (pt *PositionTracker) UpdateLockOrderID(oldID, newID string) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	pt.positions.UpdateLockOrderID(oldID, newID)
+	if pt.lockedAt != nil {
+		if ts, ok := pt.lockedAt[oldID]; ok {
+			delete(pt.lockedAt, oldID)
+			pt.lockedAt[newID] = ts
+		}
+	}
 }
 
 func (pt *PositionTracker) HasPosition(holdID string) bool {
@@ -303,9 +346,9 @@ func (pt *PositionTracker) Reconcile(symbolCode string, actualPositions []positi
 	var activePositions []position.Position
 	for _, p := range pt.positions {
 		if actual, exists := actualMap[p.ExecutionID]; exists {
-			// 返済注文でロック中の建玉は OrderTracker.Update の約定消し込み（Reduce）との
+			// 返済注文でロック中（保護上限時間内）の建玉は OrderTracker.Update の約定消し込み（Reduce）との
 			// 二重減算を防ぐため、LeavesQty を直接上書きしない
-			if len(p.Locks) == 0 {
+			if !pt.hasFreshLockLocked(p, now) {
 				p.LeavesQty = actual.LeavesQty
 			}
 			p.HoldQty = actual.HoldQty
@@ -318,13 +361,16 @@ func (pt *PositionTracker) Reconcile(symbolCode string, actualPositions []positi
 					inGrace = true
 				}
 			}
-			// 2) 返済注文でロック中の建玉は OrderTracker.Update が約定適用・PnL計上を完了するまで保持
-			if inGrace || len(p.Locks) > 0 {
+			// 2) 返済注文でロック中（保護上限時間内）の建玉は OrderTracker.Update が約定適用・PnL計上を完了するまで保持
+			if inGrace || pt.hasFreshLockLocked(p, now) {
 				activePositions = append(activePositions, p)
 				continue
 			}
 
 			delete(pt.addedAt, p.ExecutionID)
+			for ordID := range p.Locks {
+				delete(pt.lockedAt, ordID)
+			}
 			if pt.logger != nil {
 				pt.logger.Info("🧹 [GHOST_POSITION_CLEARED] 取引所ですでに決済済みの建玉をメモリから消去しました",
 					slog.String("symbol", symbolCode),
