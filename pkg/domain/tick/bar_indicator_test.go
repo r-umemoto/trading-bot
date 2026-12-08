@@ -1,6 +1,7 @@
 package tick
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
@@ -68,4 +69,29 @@ func TestOneMinBarIndicator(t *testing.T) {
 	if bar2.Volume != 100 { // 1600 - 1500 = 100
 		t.Errorf("expected volume 100, got %f", bar2.Volume)
 	}
+}
+
+func TestOneMinBarIndicator_ConcurrentUpdateAndBars(t *testing.T) {
+	indicator := NewOneMinBarIndicator("1min_bar_race")
+	baseTime := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			indicator.Update(Tick{
+				CurrentPriceTime: baseTime.Add(time.Duration(i) * 2 * time.Second),
+				Price:            1000 + float64(i%10),
+				TradingVolume:    float64((i + 1) * 100),
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			_ = indicator.Bars()
+		}
+	}()
+	wg.Wait()
 }

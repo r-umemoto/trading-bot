@@ -366,9 +366,19 @@ func (n *SniperNest) GetActiveOrders() []*order.Order {
 	return cloneOrderSlice(n.orders.GetAllActive())
 }
 
+func (n *SniperNest) currentTimeLocked() time.Time {
+	if !n.lastTickTime.IsZero() {
+		return n.lastTickTime
+	}
+	return time.Now()
+}
+
 // UpdateOrders は注文・約定レポートをもとに、内部の状態を更新します。
 func (n *SniperNest) UpdateOrders(report order.Orders) {
-	n.Update(report, time.Now())
+	n.mu.Lock()
+	now := n.currentTimeLocked()
+	n.mu.Unlock()
+	n.Update(report, now)
 }
 
 // ReconcilePositions は取引所から直接取得した実建玉一覧をもとに、メモリ上の建玉状態を自己修復・同期します。
@@ -449,12 +459,9 @@ func (n *SniperNest) HasSniper(sniperID string) bool {
 func (n *SniperNest) FailSendingOrder(sniperID string, ord *order.Order) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.orders.FailOrder(sniperID, ord) {
+	errTime := n.currentTimeLocked()
+	if n.orders.FailOrderAt(sniperID, ord, errTime) {
 		if ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT {
-			errTime := n.lastTickTime
-			if errTime.IsZero() {
-				errTime = time.Now()
-			}
 			n.cooldowns.TriggerWithTime(sniperID, errTime)
 		}
 	}

@@ -192,6 +192,8 @@ func processFile(path string, symbolStats map[string]*SymbolStat, queueStats map
 	jst := time.FixedZone("JST", 9*60*60)
 
 	scanner := bufio.NewScanner(file)
+	// デフォルト64KB制限で長いJSONL行が途中打ち切りにならないよう1MBまで拡張
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		var entry LogEntry
 		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
@@ -270,6 +272,9 @@ func processFile(path string, symbolStats map[string]*SymbolStat, queueStats map
 				q.Max = entry.QueueTimeMs
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Printf("警告: ファイル %s のスキャン中にエラーが発生しました: %v\n", path, err)
 	}
 }
 

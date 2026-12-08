@@ -96,13 +96,21 @@ func matchesTrackedOrder(o, target *order.Order) bool {
 }
 
 func (ot *OrderTracker) FailOrder(sniperID string, ord *order.Order) bool {
+	return ot.FailOrderAt(sniperID, ord, time.Now())
+}
+
+// FailOrderAt は指定時刻（バックテスト時はシミュレーション時刻）で墓標を記録しつつ発注失敗を処理します。
+func (ot *OrderTracker) FailOrderAt(sniperID string, ord *order.Order, deletedAt time.Time) bool {
+	if deletedAt.IsZero() {
+		deletedAt = time.Now()
+	}
 	orders := ot.activeOrders[sniperID]
 	for i, o := range orders {
 		if matchesTrackedOrder(o, ord) {
 			ot.activeOrders[sniperID] = append(orders[:i], orders[i+1:]...)
 			ot.tombstones[sniperID] = append(ot.tombstones[sniperID], tombstoneEntry{
 				ord:       o,
-				deletedAt: time.Now(),
+				deletedAt: deletedAt,
 			})
 			if ot.positions != nil {
 				ot.positions.UnlockPositions(o.ID)

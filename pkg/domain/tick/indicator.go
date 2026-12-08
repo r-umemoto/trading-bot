@@ -1,6 +1,11 @@
 package tick
 
+import "sync"
+
 // Indicator は各種計算指標が満たすべきインターフェースです。
+// 注意: Update は WebSocket 受信ゴルーチン（DataPool.PushTick）から呼ばれ、
+// 各インジケーター独自の値参照メソッドは戦略評価ゴルーチンから並行に呼ばれるため、
+// 可変状態を持つ実装は内部で sync.RWMutex 等による同期を行う必要があります。
 type Indicator interface {
 	// ID はこの指標の一意識別子を返します（例："SMA_75", "VWAP_5min"）
 	ID() string
@@ -29,6 +34,7 @@ type FetcherIndicator interface {
 
 // StaticFloatIndicator は、外部から値をセットされる静的な指標です（例: 前日からのSMAなど、Tickで更新されないもの）
 type StaticFloatIndicator struct {
+	mu    sync.RWMutex
 	id    string
 	value float64
 }
@@ -50,10 +56,14 @@ func (i *StaticFloatIndicator) Update(tick Tick) {
 }
 
 func (i *StaticFloatIndicator) Value() interface{} {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
 	return i.value
 }
 
 func (i *StaticFloatIndicator) SetValue(val float64) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
 	i.value = val
 }
 
