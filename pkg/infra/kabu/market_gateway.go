@@ -22,6 +22,13 @@ import (
 	"github.com/r-umemoto/trading-bot/pkg/infra/kabu/storage"
 )
 
+var kabuJSTLocation = func() *time.Location {
+	if loc, err := time.LoadLocation("Asia/Tokyo"); err == nil {
+		return loc
+	}
+	return time.FixedZone("Asia/Tokyo", 9*60*60)
+}()
+
 func NewMarketGateway(client *api.KabuClient, wsClient *api.WSClient) *MarketGateway {
 	m := &MarketGateway{
 		client:              client,
@@ -110,8 +117,7 @@ var _ Sender = (*MarketGateway)(nil)
 
 func (m *MarketGateway) Listen(ctx context.Context) (*market.MarketChannels, error) {
 	// 0. Tick収録用 CSVLogger を同期初期化（ゴルーチン内での log.Fatalf による異常終了を防止）
-	jst := time.FixedZone("JST", 9*60*60)
-	today := time.Now().In(jst).Format("20060102")
+	today := time.Now().In(kabuJSTLocation).Format("20060102")
 	m.csvLoggerMu.Lock()
 	baseDir := m.dataDir
 	if baseDir == "" {
@@ -420,11 +426,6 @@ func (m *MarketGateway) GetOrders(ctx context.Context) (order.Orders, error) {
 		return order.Orders{}, fmt.Errorf("注文取得失敗: %w", err)
 	}
 
-	loc, err := time.LoadLocation("Asia/Tokyo")
-	if err != nil {
-		loc = time.FixedZone("Asia/Tokyo", 9*60*60)
-	}
-
 	domainOrders := make([]order.Order, 0, len(ords))
 	for _, ord := range ords {
 		action := order.ACTION_BUY
@@ -499,7 +500,7 @@ func (m *MarketGateway) GetOrders(ctx context.Context) (order.Orders, error) {
 		} else if len(ord.ID) >= 8 {
 			// Fallback: If details contain no parsable timestamps (e.g. cancelled order with empty ExecutionDay),
 			// parse the date from the order ID prefix to ensure a correct non-today CreatedAt day is set.
-			if dateVal, err := time.ParseInLocation("20060102", ord.ID[:8], loc); err == nil {
+			if dateVal, err := time.ParseInLocation("20060102", ord.ID[:8], kabuJSTLocation); err == nil {
 				o.CreatedAt = dateVal
 			}
 		}
