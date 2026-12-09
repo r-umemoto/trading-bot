@@ -488,11 +488,20 @@ func (n *SniperNest) HandleOrderRejection(sniperID string, ord *order.Order, err
 
 	// 建玉強制削除は、「決済指定内容に誤りがある（取引所にその建玉IDが実在しない）エラー」の時のみ行う。
 	var rejectErr order.RejectError
-	if ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT && ord.Request != nil && len(ord.Request.ClosePositions) > 0 {
-		if errors.As(err, &rejectErr) && rejectErr.IsPositionMissing() {
+	isPosMissing := errors.As(err, &rejectErr) && rejectErr.IsPositionMissing()
+	if ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT {
+		if isPosMissing && ord.Request != nil && len(ord.Request.ClosePositions) > 0 {
 			for _, cp := range ord.Request.ClosePositions {
 				n.positions.RemovePosition(cp.HoldID)
 			}
+		} else if !isPosMissing {
+			// 建玉拘束解除待ち（HTTP 400 1009001 等）による一時的な返済拒絶で毎Tick連射しないよう
+			// 1秒間の返済クールダウンを発動する
+			errTime := n.lastTickTime
+			if errTime.IsZero() {
+				errTime = time.Now()
+			}
+			n.cooldowns.TriggerWithTime(sniperID, errTime)
 		}
 	}
 }

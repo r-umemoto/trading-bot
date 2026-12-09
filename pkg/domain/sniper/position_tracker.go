@@ -9,18 +9,55 @@ import (
 	"github.com/r-umemoto/trading-bot/pkg/domain/position"
 )
 
+const defaultReconcileGracePeriod = 5 * time.Second
+
 // PositionTracker tracks physical positions, close matching, and PnL for a symbol.
 // It acts as a thread-safe repository and domain service managing a unified position pool for the nest.
 type PositionTracker struct {
-	mu        sync.RWMutex
-	positions position.Positions
-	logger    *slog.Logger
+	mu                   sync.RWMutex
+	positions            position.Positions
+	addedAt              map[string]time.Time
+	reconcileGracePeriod time.Duration
+	nowFunc              func() time.Time
+	logger               *slog.Logger
 }
 
 func NewPositionTracker(logger *slog.Logger) *PositionTracker {
 	return &PositionTracker{
-		positions: make(position.Positions, 0),
-		logger:    logger,
+		positions:            make(position.Positions, 0),
+		addedAt:              make(map[string]time.Time),
+		reconcileGracePeriod: defaultReconcileGracePeriod,
+		nowFunc:              time.Now,
+		logger:               logger,
+	}
+}
+
+// SetReconcileGracePeriod は新規登録直後の建玉を Reconcile でゴースト誤消去しないための猶予期間を設定します。
+func (pt *PositionTracker) SetReconcileGracePeriod(d time.Duration) {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	pt.reconcileGracePeriod = d
+}
+
+func (pt *PositionTracker) now() time.Time {
+	if pt.nowFunc != nil {
+		return pt.nowFunc()
+	}
+	return time.Now()
+}
+
+func (pt *PositionTracker) pruneAddedAtLocked() {
+	if len(pt.addedAt) == 0 {
+		return
+	}
+	existing := make(map[string]bool, len(pt.positions))
+	for _, p := range pt.positions {
+		existing[p.ExecutionID] = true
+	}
+	for id := range pt.addedAt {
+		if !existing[id] {
+			delete(pt.addedAt, id)
+		}
 	}
 }
 
@@ -43,6 +80,10 @@ func (pt *PositionTracker) ApplyExecution(sniperID string, symbolCode string, ex
 	}
 
 	if !isExit {
+		if pt.addedAt == nil {
+			pt.addedAt = make(map[string]time.Time)
+		}
+		pt.addedAt[exec.ID] = pt.now()
 		pt.positions = append(pt.positions, position.Position{
 			ExecutionID: exec.ID,
 			SniperID:    sniperID, // 🌟 エントリー元のスナイパーIDを記録
@@ -106,6 +147,7 @@ func (pt *PositionTracker) reducePositions(
 			recordPnL(targetSniper, pnl)
 		}
 	})
+	pt.pruneAddedAtLocked()
 
 	holdTimeSec := 0.0
 	if !earliestEntryTime.IsZero() && !sellTime.IsZero() {
@@ -238,6 +280,7 @@ func (pt *PositionTracker) RemovePosition(holdID string) {
 		newPositions = append(newPositions, p)
 	}
 	pt.positions = newPositions
+	delete(pt.addedAt, holdID)
 }
 
 // Reconcile は取引所に実在する建玉リストとメモリ上の建玉リストを突き合わせ、
@@ -254,14 +297,34 @@ func (pt *PositionTracker) Reconcile(symbolCode string, actualPositions []positi
 		}
 	}
 
+	now := pt.now()
+
 	// 1. メモリ上に存在するが、取引所にもう存在しないゴースト建玉を消去
 	var activePositions []position.Position
 	for _, p := range pt.positions {
 		if actual, exists := actualMap[p.ExecutionID]; exists {
-			// 残存数量の同期（部分決済などに対応）
-			p.LeavesQty = actual.LeavesQty
+			// 返済注文でロック中の建玉は OrderTracker.Update の約定消し込み（Reduce）との
+			// 二重減算を防ぐため、LeavesQty を直接上書きしない
+			if len(p.Locks) == 0 {
+				p.LeavesQty = actual.LeavesQty
+			}
+			p.HoldQty = actual.HoldQty
 			activePositions = append(activePositions, p)
 		} else {
+			// 1) 登録直後の建玉は /positions 反映ラグやスナップショット取得中の約定による誤消去を防ぐため猶予期間内は保持
+			inGrace := false
+			if pt.reconcileGracePeriod > 0 && pt.addedAt != nil {
+				if trackedAt, ok := pt.addedAt[p.ExecutionID]; ok && now.Sub(trackedAt) < pt.reconcileGracePeriod {
+					inGrace = true
+				}
+			}
+			// 2) 返済注文でロック中の建玉は OrderTracker.Update が約定適用・PnL計上を完了するまで保持
+			if inGrace || len(p.Locks) > 0 {
+				activePositions = append(activePositions, p)
+				continue
+			}
+
+			delete(pt.addedAt, p.ExecutionID)
 			if pt.logger != nil {
 				pt.logger.Info("🧹 [GHOST_POSITION_CLEARED] 取引所ですでに決済済みの建玉をメモリから消去しました",
 					slog.String("symbol", symbolCode),

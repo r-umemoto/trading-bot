@@ -363,6 +363,48 @@ func TestKabuClient_ConcurrentTokenRefreshAndRequests(t *testing.T) {
 	wg.Wait()
 }
 
+func TestKabuAPIError_IsRejected_TransientStatuses(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      api.KabuAPIError
+		wantRej  bool
+	}{
+		{
+			name:    "HTTP 400 business reject",
+			err:     api.KabuAPIError{StatusCode: http.StatusBadRequest, Code: 1009001},
+			wantRej: true,
+		},
+		{
+			name:    "Code 8 position missing",
+			err:     api.KabuAPIError{StatusCode: http.StatusBadRequest, Code: 8},
+			wantRej: true,
+		},
+		{
+			name:    "HTTP 429 rate limit is transient",
+			err:     api.KabuAPIError{StatusCode: http.StatusTooManyRequests, Code: 429},
+			wantRej: false,
+		},
+		{
+			name:    "HTTP 401 unauthorized is transient",
+			err:     api.KabuAPIError{StatusCode: http.StatusUnauthorized, Code: 401},
+			wantRej: false,
+		},
+		{
+			name:    "HTTP 500 server error is transient",
+			err:     api.KabuAPIError{StatusCode: http.StatusInternalServerError},
+			wantRej: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.err.IsRejected(); got != tc.wantRej {
+				t.Errorf("IsRejected() = %v, want %v (err=%+v)", got, tc.wantRej, tc.err)
+			}
+		})
+	}
+}
+
 // Helper function to check error type
 func errAs(err error, target interface{}) bool {
 	type wrapper interface {

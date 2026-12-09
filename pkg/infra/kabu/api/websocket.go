@@ -6,19 +6,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
 
+const (
+	defaultWSHandshakeTimeout = 10 * time.Second
+	defaultWSReadTimeout      = 60 * time.Second
+	defaultWSPingInterval     = 20 * time.Second
+	defaultWSWriteTimeout     = 5 * time.Second
+)
+
 // WSClient はWebSocket通信を管理する構造体です
 type WSClient struct {
-	URL string
+	URL          string
+	ReadTimeout  time.Duration // 0 の場合は defaultWSReadTimeout (60s)
+	PingInterval time.Duration // 0 の場合は defaultWSPingInterval (20s)
 }
 
 // NewWSClient はWebSocketクライアントを生成します
 func NewWSClient(url string) *WSClient {
 	return &WSClient{
-		URL: url,
+		URL:          url,
+		ReadTimeout:  defaultWSReadTimeout,
+		PingInterval: defaultWSPingInterval,
 	}
 }
 
@@ -29,27 +42,65 @@ type PushMessage BoardResponse
 // Listen はサーバーに接続し、受信したデータをチャネル(ch)に流し続けます。
 // この関数はGoroutineで非同期に実行されることを想定しています。
 func (w *WSClient) Listen(ctx context.Context, ch chan<- PushMessage) error {
-	// 1. サーバーへ接続
+	readTimeout := w.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultWSReadTimeout
+	}
+	pingInterval := w.PingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultWSPingInterval
+	}
+	if pingInterval >= readTimeout {
+		pingInterval = readTimeout / 2
+		if pingInterval <= 0 {
+			pingInterval = time.Millisecond
+		}
+	}
+
+	// 1. サーバーへ接続（Context キャンセル・ハンドシェイクタイムアウト対応）
 	fmt.Printf("WebSocket接続開始: %s\n", w.URL)
-	conn, _, err := websocket.DefaultDialer.Dial(w.URL, nil)
+	dialer := websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: defaultWSHandshakeTimeout,
+	}
+	conn, _, err := dialer.DialContext(ctx, w.URL, nil)
 	if err != nil {
 		return fmt.Errorf("WebSocket接続エラー: %w", err)
 	}
 	defer conn.Close()
 	fmt.Println("WebSocket接続成功！価格の監視をスタートします。")
 
-	// contextキャンセル時に接続を閉じるためのGoroutine
+	// ハーフオープン切断検知用の ReadDeadline と Pong ハンドラを設定
+	if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+		return fmt.Errorf("WebSocket ReadDeadline設定エラー: %w", err)
+	}
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+
+	// contextキャンセル監視および定期Ping送信用のGoroutine
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
-		select {
-		case <-ctx.Done():
-			conn.Close()
-		case <-done:
+		pingTicker := time.NewTicker(pingInterval)
+		defer pingTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			case <-done:
+				return
+			case <-pingTicker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(defaultWSWriteTimeout)); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
 		}
 	}()
 
-	// 2. データの受信ループ（切断されるまで無限ループ）
+	// 2. データの受信ループ（切断またはReadTimeout超過まで無限ループ）
 	for {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
@@ -60,6 +111,8 @@ func (w *WSClient) Listen(ctx context.Context, ch chan<- PushMessage) error {
 				return fmt.Errorf("WebSocket読み取りエラー (切断されました): %w", err)
 			}
 		}
+		// メッセージ受信ごとに ReadDeadline を延長
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 
 		// 3. 受け取ったJSONを構造体に変換
 		var pushMsg PushMessage
