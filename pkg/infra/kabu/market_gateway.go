@@ -513,7 +513,7 @@ func (m *MarketGateway) GetPositions(ctx context.Context, product order.ProductT
 	}
 	positions, err := m.client.GetPositionsContext(ctx, arg)
 	if err != nil {
-		return nil, fmt.Errorf("建玉取得失敗: %d)", product)
+		return nil, fmt.Errorf("建玉取得失敗 (product=%d): %w", product, err)
 	}
 
 	decodePositons := make([]position.Position, 0, len(positions))

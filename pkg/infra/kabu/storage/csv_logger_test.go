@@ -220,3 +220,58 @@ func TestCSVLogger_LogAfterClose_NoPanic(t *testing.T) {
 		CurrentPriceTime: time.Now(),
 	})
 }
+
+func TestCSVLogger_FullTenLevelBoard_NoBestQuoteDuplication(t *testing.T) {
+	tempDir := t.TempDir()
+	logger, err := storage.NewCSVLogger("5016", "20261208", tempDir)
+	if err != nil {
+		t.Fatalf("failed to create CSVLogger: %v", err)
+	}
+
+	// MarketGateway.toTick と同じく SellBoard/BuyBoard に 1本目〜10本目（計10要素）を格納したTick
+	sellBoard := make([]tick.Quote, 10)
+	buyBoard := make([]tick.Quote, 10)
+	for i := 0; i < 10; i++ {
+		sellBoard[i] = tick.Quote{Price: 2001 + float64(i), Qty: float64((i + 1) * 100)}
+		buyBoard[i] = tick.Quote{Price: 2000 - float64(i), Qty: float64((i + 1) * 1000)}
+	}
+
+	logger.Log(tick.Tick{
+		Symbol:           "5016",
+		Price:            2000,
+		CurrentPriceTime: time.Date(2026, 12, 8, 9, 5, 0, 0, time.Local),
+		BestAsk:          tick.FirstQuote{Price: sellBoard[0].Price, Qty: sellBoard[0].Qty},
+		BestBid:          tick.FirstQuote{Price: buyBoard[0].Price, Qty: buyBoard[0].Qty},
+		SellBoard:        sellBoard,
+		BuyBoard:         buyBoard,
+	})
+	logger.Close()
+
+	file, err := os.Open(filepath.Join(tempDir, "5016_20261208.csv"))
+	if err != nil {
+		t.Fatalf("failed to open CSV: %v", err)
+	}
+	defer file.Close()
+
+	records, err := csv.NewReader(file).ReadAll()
+	if err != nil {
+		t.Fatalf("failed to read CSV: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("expected 2 rows (header + 1 record), got %d", len(records))
+	}
+	rec := records[1]
+
+	// BestAsk (cols 5,6) = 2001 / 100, BestBid (cols 7,8) = 2000 / 1000
+	if rec[5] != "2001" || rec[6] != "100" || rec[7] != "2000" || rec[8] != "1000" {
+		t.Fatalf("unexpected best quotes: %v", rec[5:9])
+	}
+	// Ask2 (cols 9,10) = 2002 / 200 (Sell1の重複ではないこと), Bid2 (cols 11,12) = 1999 / 2000
+	if rec[9] != "2002" || rec[10] != "200" || rec[11] != "1999" || rec[12] != "2000" {
+		t.Fatalf("expected Ask2/Bid2 to be level 2 without duplication, got %v", rec[9:13])
+	}
+	// Ask10 (cols 41,42) = 2010 / 1000 (10本目が欠落していないこと), Bid10 (cols 43,44) = 1991 / 10000
+	if rec[41] != "2010" || rec[42] != "1000" || rec[43] != "1991" || rec[44] != "10000" {
+		t.Fatalf("expected Ask10/Bid10 to be level 10, got %v", rec[41:45])
+	}
+}

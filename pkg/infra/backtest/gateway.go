@@ -476,13 +476,18 @@ func (g *SyncBacktestGateway) getDepth(symbol string, action order.Action, price
 		return 0
 	}
 	board := t.BuyBoard
+	best := t.BestBid
 	if action == order.ACTION_SELL {
 		board = t.SellBoard
+		best = t.BestAsk
 	}
 	for _, q := range board {
 		if q.Price == price {
 			return q.Qty
 		}
+	}
+	if best.Price == price {
+		return best.Qty
 	}
 	return 0
 }

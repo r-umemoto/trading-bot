@@ -92,3 +92,46 @@ func TestInferPriceRangeGroupsFromCSV(t *testing.T) {
 		t.Errorf("expected 7203 to be inferred as TSE_STANDARD, got %v", inferred["7203"])
 	}
 }
+
+func TestRunCustomCSVFeeder_BoardLevels_NewAndLegacyCSV(t *testing.T) {
+	tempDir := t.TempDir()
+	header := "Time,Symbol,Price,TradingVolume,VWAP,BestAskPrice,BestAskQty,BestBidPrice,BestBidQty," +
+		"Ask2P,Ask2Q,Bid2P,Bid2Q,Ask3P,Ask3Q,Bid3P,Bid3Q,Ask4P,Ask4Q,Bid4P,Bid4Q," +
+		"Ask5P,Ask5Q,Bid5P,Bid5Q,Ask6P,Ask6Q,Bid6P,Bid6Q,Ask7P,Ask7Q,Bid7P,Bid7Q," +
+		"Ask8P,Ask8Q,Bid8P,Bid8Q,Ask9P,Ask9Q,Bid9P,Bid9Q,Ask10P,Ask10Q,Bid10P,Bid10Q," +
+		"CurrentPriceStatus\n"
+
+	// 1行目: 正常な新フォーマット (BestAsk=2001, Ask2=2002, Ask3=2003)
+	// 2行目: 旧CSVLoggerで記録された重複フォーマット (BestAsk=2001, Ask2=2001(重複), Ask3=2002)
+	rowNew := "09:00:01.000,7203,2000,1000,2000,2001,100,2000,200," +
+		"2002,300,1999,400,2003,500,1998,600,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1\n"
+	rowLegacy := "09:00:02.000,7203,2000,2000,2000,2001,100,2000,200," +
+		"2001,100,2000,200,2002,300,1999,400,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1\n"
+
+	csvPath := filepath.Join(tempDir, "all_20261208.csv")
+	if err := os.WriteFile(csvPath, []byte(header+rowNew+rowLegacy), 0644); err != nil {
+		t.Fatalf("failed to write CSV: %v", err)
+	}
+
+	ch := make(chan tick.Tick, 10)
+	if err := runCustomCSVFeeder(csvPath, ch); err != nil {
+		t.Fatalf("runCustomCSVFeeder failed: %v", err)
+	}
+
+	tNew := <-ch
+	if len(tNew.SellBoard) != 3 || tNew.SellBoard[0].Price != 2001 || tNew.SellBoard[1].Price != 2002 || tNew.SellBoard[2].Price != 2003 {
+		t.Fatalf("unexpected new-format SellBoard: %+v", tNew.SellBoard)
+	}
+	if len(tNew.BuyBoard) != 3 || tNew.BuyBoard[0].Price != 2000 || tNew.BuyBoard[1].Price != 1999 || tNew.BuyBoard[2].Price != 1998 {
+		t.Fatalf("unexpected new-format BuyBoard: %+v", tNew.BuyBoard)
+	}
+
+	tLegacy := <-ch
+	// 旧フォーマットの Ask2/Bid2 重複が除去され、2001->2002 / 2000->1999 の正しい順序になっていること
+	if len(tLegacy.SellBoard) != 2 || tLegacy.SellBoard[0].Price != 2001 || tLegacy.SellBoard[1].Price != 2002 {
+		t.Fatalf("unexpected legacy-format SellBoard (expected deduped): %+v", tLegacy.SellBoard)
+	}
+	if len(tLegacy.BuyBoard) != 2 || tLegacy.BuyBoard[0].Price != 2000 || tLegacy.BuyBoard[1].Price != 1999 {
+		t.Fatalf("unexpected legacy-format BuyBoard (expected deduped): %+v", tLegacy.BuyBoard)
+	}
+}

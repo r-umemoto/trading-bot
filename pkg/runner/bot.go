@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -42,7 +43,10 @@ func RunBot() error {
 	}
 	opTargets, err := portfolio.LoadOperationsFromJSON(operationsPath)
 	if err != nil {
-		// operations.json が存在しない場合は空としてフォールバック（下位互換性）
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("作戦設定(%s)の読み込みに失敗しました: %w", operationsPath, err)
+		}
+		// operations.json が存在しない場合のみ空としてフォールバック（下位互換性）
 		opTargets = nil
 	}
 

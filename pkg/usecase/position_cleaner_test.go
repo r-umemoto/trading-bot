@@ -315,3 +315,34 @@ func TestPositionCleaner_CleanupOnStartup_RespectsHoldQtyAndHoldID(t *testing.T)
 		t.Errorf("unexpected second startup exit order: %+v", gateway.sentOrders[1])
 	}
 }
+
+func TestPositionCleaner_CleanAllPositions_ReturnsErrorWhenPositionsRemain(t *testing.T) {
+	stuckPos := []position.Position{
+		{
+			ExecutionID: "HOLD_STUCK",
+			Symbol:      "7203",
+			Exchange:    order.EXCHANGE_TOSHO,
+			Action:      order.ACTION_BUY,
+			TradeType:   order.TRADE_TYPE_GENERAL_DAY,
+			AccountType: order.ACCOUNT_SPECIAL,
+			LeavesQty:   100,
+			HoldQty:     0,
+		},
+	}
+	// 全リトライ（初回＋5回＝計6回）で建玉が消えない状態を模擬
+	gateway := &mockGateway{
+		positionsQueue: [][]position.Position{
+			stuckPos, stuckPos, stuckPos, stuckPos, stuckPos, stuckPos,
+		},
+	}
+
+	cleaner := NewPositionCleaner(nil, gateway)
+	cleaner.cancelWait = 0
+	cleaner.retryWait = 0
+	cleaner.orderInterval = 0
+
+	err := cleaner.CleanAllPositions(context.Background())
+	if err == nil {
+		t.Fatal("expected CleanAllPositions to return an error when unclosed positions remain after retries")
+	}
+}

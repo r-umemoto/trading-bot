@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -74,7 +75,10 @@ func RunBacktest() error {
 
 	opTargets, err := portfolio.LoadOperationsFromJSON(operationsPath)
 	if err != nil {
-		// operations.json が存在しない場合は空としてフォールバック
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("作戦設定(%s)の読み込みに失敗しました: %w", operationsPath, err)
+		}
+		// operations.json が存在しない場合のみ空としてフォールバック
 		opTargets = nil
 	}
 
@@ -637,6 +641,13 @@ func runCustomCSVFeeder(csvPath string, tickChan chan<- tick.Tick) error {
 
 		var sellBoard []tick.Quote
 		var buyBoard []tick.Quote
+		// 本番（MarketGateway.toTick）と一致させるため、最良気配（1本目）を先頭（index 0）に格納する
+		if askPrice > 0 {
+			sellBoard = append(sellBoard, tick.Quote{Price: askPrice, Qty: askQty})
+		}
+		if bidPrice > 0 {
+			buyBoard = append(buyBoard, tick.Quote{Price: bidPrice, Qty: bidQty})
+		}
 		fallbackStatusIdx := 9 // デフォルト（旧フォーマット）
 
 		// フル板情報がある場合 (新フォーマット)
@@ -649,10 +660,11 @@ func runCustomCSVFeeder(csvPath string, tickChan chan<- tick.Tick) error {
 				bidP, _ := strconv.ParseFloat(record[base+2], 64)
 				bidQ, _ := strconv.ParseFloat(record[base+3], 64)
 
-				if askP > 0 {
+				// 旧CSVLoggerで Ask2/Bid2 に BestAsk/BestBid が重複出力されていた収録済みCSVとの後方互換性維持
+				if askP > 0 && !(i == 0 && askP == askPrice && askQ == askQty) {
 					sellBoard = append(sellBoard, tick.Quote{Price: askP, Qty: askQ})
 				}
-				if bidP > 0 {
+				if bidP > 0 && !(i == 0 && bidP == bidPrice && bidQ == bidQty) {
 					buyBoard = append(buyBoard, tick.Quote{Price: bidP, Qty: bidQ})
 				}
 			}
