@@ -113,9 +113,17 @@ func (c *KabuClient) GetBoard(symbol string) (*BoardResponse, error) {
 	return c.GetBoardContext(context.Background(), symbol)
 }
 
-// GetBoardContext はコンテキスト付きで指定した銘柄の板情報を取得します
+// GetBoardContext はコンテキスト付きで東証(@1)銘柄の板情報を取得します
 func (c *KabuClient) GetBoardContext(ctx context.Context, symbol string) (*BoardResponse, error) {
-	endpoint := fmt.Sprintf("/board/%s@1", symbol) // @1は東証
+	return c.GetBoardForExchangeContext(ctx, symbol, EXCHANGE_TYPE_TOSHO)
+}
+
+// GetBoardForExchangeContext はコンテキストと市場コードを指定して銘柄の板情報を取得します
+func (c *KabuClient) GetBoardForExchangeContext(ctx context.Context, symbol string, exchange ExchageType) (*BoardResponse, error) {
+	if exchange == 0 {
+		exchange = EXCHANGE_TYPE_TOSHO
+	}
+	endpoint := fmt.Sprintf("/board/%s@%d", symbol, exchange)
 
 	// ヘッダーセットなどのボイラープレートは一切不要になる
 	resp, err := c.doRequest(ctx, "GET", endpoint, nil)

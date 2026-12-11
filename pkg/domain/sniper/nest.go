@@ -50,7 +50,8 @@ type SniperNest struct {
 	cooldowns    *CooldownTracker
 	Logger       *slog.Logger
 	mu           sync.Mutex
-	lastTickTime time.Time // 🌟 最新のシミュレーション時刻を保存（エラー発生時の時間軸統一用）
+	lastTickTime time.Time        // 🌟 最新のシミュレーション時刻を保存（エラー発生時の時間軸統一用）
+	clockFunc    func() time.Time // バックテスト時のみシミュレーション時計を注入（本番は nil -> time.Now()）
 }
 
 func NewSniperNest(code string, detail symbol.Symbol, snipers []*Sniper, logger *slog.Logger) *SniperNest {
@@ -366,9 +367,29 @@ func (n *SniperNest) GetActiveOrders() []*order.Order {
 	return cloneOrderSlice(n.orders.GetAllActive())
 }
 
+// SetClock は注文照合・墓標タイムアウト判定に使用する時計関数を注入します（バックテスト用）。
+// 未設定（nil）の場合は本番用に time.Now() を使用します。
+func (n *SniperNest) SetClock(fn func() time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.clockFunc = fn
+}
+
+func (n *SniperNest) orderClockLocked() time.Time {
+	if n.clockFunc != nil {
+		if t := n.clockFunc(); !t.IsZero() {
+			return t
+		}
+	}
+	return time.Now()
+}
+
 // UpdateOrders は注文・約定レポートをもとに、内部の状態を更新します。
 func (n *SniperNest) UpdateOrders(report order.Orders) {
-	n.Update(report, time.Now())
+	n.mu.Lock()
+	now := n.orderClockLocked()
+	n.mu.Unlock()
+	n.Update(report, now)
 }
 
 // ReconcilePositions は取引所から直接取得した実建玉一覧をもとに、メモリ上の建玉状態を自己修復・同期します。
@@ -449,7 +470,8 @@ func (n *SniperNest) HasSniper(sniperID string) bool {
 func (n *SniperNest) FailSendingOrder(sniperID string, ord *order.Order) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.orders.FailOrder(sniperID, ord) {
+	tombstoneTime := n.orderClockLocked()
+	if n.orders.FailOrderAt(sniperID, ord, tombstoneTime) {
 		if ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT {
 			errTime := n.lastTickTime
 			if errTime.IsZero() {

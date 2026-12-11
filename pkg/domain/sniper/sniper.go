@@ -126,7 +126,11 @@ func (s *Sniper) Evaluate(input strategy.StrategyInput) strategy.TargetPosition 
 }
 
 func (s *Sniper) logStatus(input strategy.StrategyInput) {
-	if time.Since(s.lastStatusLogAt) < 1*time.Second {
+	now := input.LatestTick.CurrentPriceTime
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !s.lastStatusLogAt.IsZero() && now.Sub(s.lastStatusLogAt) < 1*time.Second {
 		return
 	}
 	s.Logger.Info("STRATEGY_STATUS",
@@ -134,7 +138,7 @@ func (s *Sniper) logStatus(input strategy.StrategyInput) {
 		slog.Float64("price", input.LatestTick.Price),
 		slog.Float64("hold_qty", input.HoldQty()),
 	)
-	s.lastStatusLogAt = time.Now()
+	s.lastStatusLogAt = now
 }
 
 // OrderlyExit はスナイパーを撤退中（LifecycleExiting）に遷移させ、次回Tickで保有建玉を成行手仕舞いさせます。

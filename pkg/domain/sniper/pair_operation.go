@@ -45,6 +45,9 @@ func (inst *InstructionStrategy) SetTarget(target strategy.TargetPosition) {
 	inst.targetPos = target
 }
 
+const defaultPairStopLossMultiplier = 2.5
+const defaultPairEntryCooldown = 60 * time.Second
+
 // PairTradingOperation は、2つの銘柄（Nest A と Nest B）を監視し、
 // スプレッド（価格差）の乖離をトリガーに両建て注文を同期執行する作戦（Operation）です。
 type PairTradingOperation struct {
@@ -57,6 +60,10 @@ type PairTradingOperation struct {
 	thresholdPriceDiff float64 // スプレッドの閾値
 	tradeQty           float64 // 取引数量
 	logger             *slog.Logger
+
+	mu                sync.Mutex
+	entryBlockedUntil time.Time
+	lastTickTime      time.Time
 }
 
 func NewPairTradingOperation(
@@ -116,8 +123,6 @@ func (o *PairTradingOperation) GetExchanges() []order.ExchangeMarket {
 }
 
 var pairTradingJST = time.FixedZone("JST", 9*60*60)
-
-const defaultPairStopLossMultiplier = 2.5
 
 func (o *PairTradingOperation) isAllowedTimeForEntry(t time.Time) bool {
 	// 日本時間 (JST) に統一して時間判定する
@@ -184,6 +189,15 @@ func (o *PairTradingOperation) HandleTick(t tick.Tick) []FireAction {
 		slog.Float64("spread", priceDiff),
 	)
 
+	if len(o.nestA.snipers) == 0 || len(o.nestB.snipers) == 0 {
+		return nil
+	}
+
+	o.mu.Lock()
+	o.lastTickTime = now
+	entryBlocked := !o.entryBlockedUntil.IsZero() && now.Before(o.entryBlockedUntil)
+	o.mu.Unlock()
+
 	// 2. 現在の保有状況の確認
 	qtyA := o.nestA.HoldQty(o.nestA.snipers[0].ID)
 	qtyB := o.nestB.HoldQty(o.nestB.snipers[0].ID)
@@ -211,8 +225,8 @@ func (o *PairTradingOperation) HandleTick(t tick.Tick) []FireAction {
 	// 4. 取引シグナルの生成
 	if qtyA == 0 && qtyB == 0 {
 		// ノーポジションのとき、スプレッド乖離を判定してエントリー
-		// 新規エントリー時のみ時間帯フィルターを適用する
-		if o.isAllowedTimeForEntry(now) {
+		// 新規エントリー時のみ時間帯フィルターおよび片脚拒絶/スキップ後のクールダウンを適用する
+		if !entryBlocked && o.isAllowedTimeForEntry(now) {
 			if priceDiff > o.thresholdPriceDiff {
 				o.logger.Warn("PAIR_ENTRY_SIGNAL_DETECTED", slog.String("reason", "spread_exceeded_positive_threshold"))
 				// 銘柄Aを売り、銘柄Bを買う
@@ -335,11 +349,29 @@ func (o *PairTradingOperation) FailCancelingOrder(sniperID string, orderID strin
 	}
 }
 
+func (o *PairTradingOperation) blockPairEntry(reasonA, reasonB string) {
+	o.strategyA.SetTarget(strategy.TargetPosition{Qty: 0.0, Price: 0.0, OrderType: order.ORDER_TYPE_MARKET, Reason: reasonA})
+	o.strategyB.SetTarget(strategy.TargetPosition{Qty: 0.0, Price: 0.0, OrderType: order.ORDER_TYPE_MARKET, Reason: reasonB})
+
+	o.mu.Lock()
+	base := o.lastTickTime
+	if base.IsZero() {
+		base = time.Now()
+	}
+	o.entryBlockedUntil = base.Add(defaultPairEntryCooldown)
+	o.mu.Unlock()
+}
+
 func (o *PairTradingOperation) DestroySendingOrder(sniperID string, ord *order.Order) {
 	if o.nestA.HasSniper(sniperID) {
 		o.nestA.DestroySendingOrder(sniperID, ord)
 	} else if o.nestB.HasSniper(sniperID) {
 		o.nestB.DestroySendingOrder(sniperID, ord)
+	}
+	// 片方のエントリー注文が売建規制キャッシュ等でスキップされた場合も、もう片脚の裸約定＆無限往復を防ぐため
+	// 両脚の目標を0に戻し、一定時間エントリーを停止する
+	if ord != nil && ord.CashMargin == order.CASH_MARGIN_MARGIN_ENTRY {
+		o.blockPairEntry("PairUnwind_SkippedA", "PairUnwind_SkippedB")
 	}
 }
 
@@ -349,10 +381,9 @@ func (o *PairTradingOperation) HandleOrderRejection(sniperID string, ord *order.
 	} else if o.nestB.HasSniper(sniperID) {
 		o.nestB.HandleOrderRejection(sniperID, ord, err)
 	}
-	// 片方のエントリー注文が拒絶された場合は、もう一方の建玉や発注が残らないよう両方の目標を0へリセットする
+	// 片方のエントリー注文が拒絶された場合は、もう一方の建玉や発注が残らないよう両方の目標を0へリセットしクールダウンする
 	if ord != nil && ord.CashMargin == order.CASH_MARGIN_MARGIN_ENTRY {
-		o.strategyA.SetTarget(strategy.TargetPosition{Qty: 0.0, Price: 0.0, OrderType: order.ORDER_TYPE_MARKET, Reason: "PairUnwind_RejectedA"})
-		o.strategyB.SetTarget(strategy.TargetPosition{Qty: 0.0, Price: 0.0, OrderType: order.ORDER_TYPE_MARKET, Reason: "PairUnwind_RejectedB"})
+		o.blockPairEntry("PairUnwind_RejectedA", "PairUnwind_RejectedB")
 	}
 }
 

@@ -638,5 +638,42 @@ func TestPairTradingOperation_SafetyGuards_LeggingStopLossEOD(t *testing.T) {
 			t.Errorf("expected both snipers to be LifecycleExiting")
 		}
 	})
+
+	t.Run("DestroySendingOrder on skipped short-regulated leg cools down pair entry", func(t *testing.T) {
+		op, _, _, dp := newPairOp()
+		now := time.Date(2026, 6, 1, 10, 0, 0, 0, pairTradingJST)
+		// Spread = +0.02 > 0.01 -> Sell A, Buy B
+		tickA := tick.Tick{Symbol: "7203", Price: 1020.0, OpeningPrice: 1000.0, CurrentPriceTime: now}
+		tickB := tick.Tick{Symbol: "7267", Price: 1000.0, OpeningPrice: 1000.0, CurrentPriceTime: now}
+		dp.PushTick(tickA)
+		dp.PushTick(tickB)
+
+		actions := op.HandleTick(tickA)
+		if len(actions) != 2 {
+			t.Fatalf("expected 2 entry actions, got %d", len(actions))
+		}
+		ordA := actions[0].Bullet.(OrderBullet).Order
+		ordB := actions[1].Bullet.(OrderBullet).Order
+
+		// 銘柄Aが売建規制キャッシュ等でスキップされた想定（DestroySendingOrder）
+		op.DestroySendingOrder(actions[0].SniperID, ordA)
+		op.DestroySendingOrder(actions[1].SniperID, ordB)
+
+		// 5秒後の次Tickではペアエントリークールダウン中のため再発射されないこと（反対脚の無限往復を防止）
+		nextTick := tick.Tick{Symbol: "7203", Price: 1020.0, OpeningPrice: 1000.0, CurrentPriceTime: now.Add(5 * time.Second)}
+		dp.PushTick(nextTick)
+		actionsDuringCooldown := op.HandleTick(nextTick)
+		if len(actionsDuringCooldown) != 0 {
+			t.Fatalf("expected 0 actions during pair entry cooldown, got %d", len(actionsDuringCooldown))
+		}
+
+		// 61秒後にはクールダウン解除され再エントリー可能であること
+		afterTick := tick.Tick{Symbol: "7203", Price: 1020.0, OpeningPrice: 1000.0, CurrentPriceTime: now.Add(61 * time.Second)}
+		dp.PushTick(afterTick)
+		actionsAfter := op.HandleTick(afterTick)
+		if len(actionsAfter) != 2 {
+			t.Fatalf("expected 2 actions after pair entry cooldown elapsed, got %d", len(actionsAfter))
+		}
+	})
 }
 

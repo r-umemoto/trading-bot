@@ -265,6 +265,7 @@ func RunBacktest() error {
 			symSnipers, ok := snipersBySymbol[symbolCode]
 			if ok && len(symSnipers) > 0 {
 				nest := sniper.NewSniperNest(symbolCode, symSnipers[0].Detail, symSnipers, symSnipers[0].Logger)
+				nest.SetClock(gateway.CurrentTime)
 				operations = append(operations, sniper.NewDefaultOperation(op.ID, nest))
 				delete(snipersBySymbol, symbolCode)
 			}
@@ -285,7 +286,9 @@ func RunBacktest() error {
 				pairSnipersBySymbol[symbolB] = listB[1:]
 
 				nestA := sniper.NewSniperNest(symbolA, sniperA.Detail, []*sniper.Sniper{sniperA}, sniperA.Logger)
+				nestA.SetClock(gateway.CurrentTime)
 				nestB := sniper.NewSniperNest(symbolB, sniperB.Detail, []*sniper.Sniper{sniperB}, sniperB.Logger)
+				nestB.SetClock(gateway.CurrentTime)
 
 				stratA := sniperA.Strategy.(*sniper.InstructionStrategy)
 				stratB := sniperB.Strategy.(*sniper.InstructionStrategy)
@@ -304,6 +307,7 @@ func RunBacktest() error {
 
 	for symbol, symSnipers := range snipersBySymbol {
 		nest := sniper.NewSniperNest(symbol, symSnipers[0].Detail, symSnipers, symSnipers[0].Logger)
+		nest.SetClock(gateway.CurrentTime)
 		opID := fmt.Sprintf("FallbackOp_%s", symbol)
 		operations = append(operations, sniper.NewDefaultOperation(opID, nest))
 		slog.Warn("作戦に未登録のスナイパーをフォールバック作戦として自動配備しました", slog.String("symbol", symbol))

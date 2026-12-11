@@ -96,13 +96,21 @@ func matchesTrackedOrder(o, target *order.Order) bool {
 }
 
 func (ot *OrderTracker) FailOrder(sniperID string, ord *order.Order) bool {
+	return ot.FailOrderAt(sniperID, ord, time.Now())
+}
+
+// FailOrderAt は指定時刻（バックテスト時はシミュレーション時刻）で墓標を記録しつつ発注失敗を処理します。
+func (ot *OrderTracker) FailOrderAt(sniperID string, ord *order.Order, deletedAt time.Time) bool {
+	if deletedAt.IsZero() {
+		deletedAt = time.Now()
+	}
 	orders := ot.activeOrders[sniperID]
 	for i, o := range orders {
 		if matchesTrackedOrder(o, ord) {
 			ot.activeOrders[sniperID] = append(orders[:i], orders[i+1:]...)
 			ot.tombstones[sniperID] = append(ot.tombstones[sniperID], tombstoneEntry{
 				ord:       o,
-				deletedAt: time.Now(),
+				deletedAt: deletedAt,
 			})
 			if ot.positions != nil {
 				ot.positions.UnlockPositions(o.ID)
@@ -514,11 +522,25 @@ func (ot *OrderTracker) Update(report order.Orders, detail symbol.Symbol, now ti
 
 // PrepareActiveOrders filters completed orders and promotes IFD child orders.
 func (ot *OrderTracker) PrepareActiveOrders(sniperID string) []*order.Order {
-	orders := ot.activeOrders[sniperID]
-	aos := order.ActiveOrders(orders)
+	prev := ot.activeOrders[sniperID]
+	aos := order.ActiveOrders(prev)
 	aos.Prepare()
-	ot.activeOrders[sniperID] = []*order.Order(aos)
-	return []*order.Order(aos)
+	next := []*order.Order(aos)
+	if ot.positions != nil && len(prev) > 0 {
+		remaining := make(map[string]bool, len(next))
+		for _, o := range next {
+			if o != nil {
+				remaining[o.ID] = true
+			}
+		}
+		for _, old := range prev {
+			if old != nil && !remaining[old.ID] {
+				ot.positions.UnlockPositions(old.ID)
+			}
+		}
+	}
+	ot.activeOrders[sniperID] = next
+	return next
 }
 
 // GetInflightStats aggregates and categorizes active orders for a sniper.

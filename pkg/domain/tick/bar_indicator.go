@@ -1,11 +1,13 @@
 package tick
 
 import (
+	"sync"
 	"time"
 )
 
-// OneMinBarIndicator は Tick データから1分足の Bar を生成・蓄積するインジケーターです。
+// OneMinBarIndicator は Tick データから1分足の Bar を生成・蓄積するスレッドセーフなインジケーターです。
 type OneMinBarIndicator struct {
+	mu            sync.RWMutex
 	id            string
 	bars          []Bar
 	currentBar    *Bar
@@ -31,6 +33,9 @@ func (i *OneMinBarIndicator) Update(tick Tick) {
 	if tick.Price <= 0 {
 		return // 価格が無効な場合は処理しない
 	}
+
+	i.mu.Lock()
+	defer i.mu.Unlock()
 
 	var tickVolume float64
 	if !i.isInitialized {
@@ -88,6 +93,9 @@ func (i *OneMinBarIndicator) Update(tick Tick) {
 
 // Bars はこれまでに生成されたバーのリストを返します。
 func (i *OneMinBarIndicator) Bars() []Bar {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+
 	result := make([]Bar, 0, len(i.bars)+1)
 	result = append(result, i.bars...)
 	if i.currentBar != nil {

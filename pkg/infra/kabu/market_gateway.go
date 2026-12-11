@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"path/filepath"
 	"sort"
@@ -66,6 +65,7 @@ type KabuClientInterface interface {
 type MarketGateway struct {
 	client        KabuClientInterface
 	wsClient      *api.WSClient
+	chMu          sync.RWMutex
 	tickChannels  map[string]chan tick.Tick
 	orderChannels map[string]chan order.Orders
 	dataPool      tick.DataPool
@@ -84,26 +84,42 @@ type MarketGateway struct {
 
 	shortDisabledMu    sync.RWMutex
 	shortDisabledUntil map[string]time.Time // key: symbol
+
+	csvLoggerMu sync.Mutex
+	csvLogger   *storage.CSVLogger
 }
 
 var _ market.MarketGateway = (*MarketGateway)(nil)
 var _ Sender = (*MarketGateway)(nil)
 
 func (m *MarketGateway) Listen(ctx context.Context) (*market.MarketChannels, error) {
+	// 0. Tick収録用 CSVLogger を同期初期化（ゴルーチン内での log.Fatalf による異常終了を防止）
+	jst := time.FixedZone("JST", 9*60*60)
+	today := time.Now().In(jst).Format("20060102")
+	csvLogger, err := storage.NewCSVLogger("all", today, filepath.Join("./data", today))
+	if err != nil {
+		return nil, fmt.Errorf("CSVロガーの初期化に失敗しました: %w", err)
+	}
+	m.csvLoggerMu.Lock()
+	m.csvLogger = csvLogger
+	m.csvLoggerMu.Unlock()
+
 	// 1. 各種ワーカーを起動
-	go m.startWebSocketLoop(ctx)
+	go m.startWebSocketLoop(ctx, csvLogger)
 	go m.startPollingLoop(ctx)
 	m.dispatcher.Start(ctx)
 
 	// 2. チャネルを整理して返す
-	ticks := make(map[string]<-chan tick.Tick)
+	m.chMu.RLock()
+	ticks := make(map[string]<-chan tick.Tick, len(m.tickChannels))
 	for sym, ch := range m.tickChannels {
 		ticks[sym] = ch
 	}
-	orders := make(map[string]<-chan order.Orders)
+	orders := make(map[string]<-chan order.Orders, len(m.orderChannels))
 	for sym, ch := range m.orderChannels {
 		orders[sym] = ch
 	}
+	m.chMu.RUnlock()
 
 	return &market.MarketChannels{
 		Ticks:  ticks,
@@ -127,7 +143,7 @@ func (m *MarketGateway) SendOrder(ctx context.Context, input order.SendOrderInpu
 		until, ok := m.shortDisabledUntil[ord.Symbol]
 		m.shortDisabledMu.RUnlock()
 		if ok && time.Now().Before(until) {
-			return ord, fmt.Errorf("%w: 売建規制銘柄のため、新規の売建（ショート）注文の発注を見合わせます (Symbol: %s)", order.ErrOrderSkipped, ord.Symbol)
+			return ord, fmt.Errorf("%w: %w: 売建規制銘柄のため、新規の売建（ショート）注文の発注を見合わせます (Symbol: %s)", order.ErrOrderSkipped, order.ErrShortRegulated, ord.Symbol)
 		}
 	}
 
@@ -591,7 +607,13 @@ func (m *MarketGateway) startPollingLoop(ctx context.Context) {
 			m.checkAndFireIFD(ctx, ords)
 
 			// 注文一覧を全銘柄のチャネルへ安全にディスパッチ
+			m.chMu.RLock()
+			orderChSnapshot := make(map[string]chan order.Orders, len(m.orderChannels))
 			for symbol, ch := range m.orderChannels {
+				orderChSnapshot[symbol] = ch
+			}
+			m.chMu.RUnlock()
+			for symbol, ch := range orderChSnapshot {
 				m.dispatchOrderReport(symbol, ch, ords)
 			}
 		}
@@ -723,33 +745,45 @@ func (m *MarketGateway) cloneChildOrderForExecution(template *order.Order, exec 
 	return child
 }
 
-func (s *MarketGateway) startWebSocketLoop(ctx context.Context) {
-	rawCh := make(chan api.PushMessage)
-
-	jst := time.FixedZone("JST", 9*60*60)
-	today := time.Now().In(jst).Format("20060102")
-	// "all" というプレフィックスで、./data/<today> ディレクトリに保存
-	logger, err := storage.NewCSVLogger("all", today, filepath.Join("./data", today))
-	if err != nil {
-		log.Fatalf("ロガーの初期化に失敗しました: %v", err)
+// Close は Tick 収録用 CSVLogger の未フラッシュ分を完全に書き出して安全に閉じます（冪等）。
+func (m *MarketGateway) Close() {
+	m.csvLoggerMu.Lock()
+	logger := m.csvLogger
+	m.csvLogger = nil
+	m.csvLoggerMu.Unlock()
+	if logger != nil {
+		logger.Close()
 	}
+}
+
+func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.CSVLogger) {
+	rawCh := make(chan api.PushMessage)
 
 	// 🔄 変換層（アダプター処理）
 	go func() {
-		defer logger.Close()
+		defer func() {
+			if logger != nil {
+				logger.Close()
+			}
+		}()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case msg := <-rawCh:
 				t := s.toTick(api.BoardResponse(msg))
-				logger.Log(t)
+				if logger != nil {
+					logger.Log(t)
+				}
 
 				// 内部の DataPool を更新
 				s.dataPool.PushTick(t)
 
 				// 該当する銘柄のチャネルへルーティング (skip-on-full)
-				if ch, ok := s.tickChannels[t.Symbol]; ok {
+				s.chMu.RLock()
+				ch, ok := s.tickChannels[t.Symbol]
+				s.chMu.RUnlock()
+				if ok {
 					select {
 					case ch <- t:
 					default:
@@ -916,12 +950,14 @@ func (m *MarketGateway) RegisterSymbols(ctx context.Context, reqs []market.Resis
 	m.regMu.Unlock()
 
 	// 0. チャネルマップの初期化
+	m.chMu.Lock()
 	for _, req := range reqs {
 		if _, exists := m.tickChannels[req.Symbol]; !exists {
 			m.tickChannels[req.Symbol] = make(chan tick.Tick, 1000)
 			m.orderChannels[req.Symbol] = make(chan order.Orders, 1000)
 		}
 	}
+	m.chMu.Unlock()
 
 	// 50銘柄ずつバッチ処理
 	const batchSize = 50
@@ -951,7 +987,11 @@ func (m *MarketGateway) RegisterSymbols(ctx context.Context, reqs []market.Resis
 
 		// レート制限（秒間上限）を考慮し、複数バッチある場合は少し待機
 		if end < len(reqs) {
-			time.Sleep(1 * time.Second)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(1 * time.Second):
+			}
 		}
 	}
 
