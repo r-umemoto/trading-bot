@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +28,7 @@ type MockKabuClient struct {
 	GetBoardCount   int
 	GetBoardFunc    func(symbol string) (*api.BoardResponse, error)
 	GetPositionsErr error
+	SendOrderFunc   func(req api.OrderRequest) (*api.OrderResponse, error)
 }
 
 func (m *MockKabuClient) GetToken() error {
@@ -45,6 +48,9 @@ func (m *MockKabuClient) GetOrdersContext(ctx context.Context) ([]api.Order, err
 
 func (m *MockKabuClient) SendOrder(req api.OrderRequest) (*api.OrderResponse, error) {
 	m.LastSendRequest = &req
+	if m.SendOrderFunc != nil {
+		return m.SendOrderFunc(req)
+	}
 	return &api.OrderResponse{OrderId: "test-order-id"}, nil
 }
 func (m *MockKabuClient) SendOrderContext(ctx context.Context, req api.OrderRequest) (*api.OrderResponse, error) {
@@ -92,6 +98,9 @@ func (m *MockKabuClient) GetBoard(symbol string) (*api.BoardResponse, error) {
 	return &api.BoardResponse{Symbol: symbol, CurrentPrice: 5000.0}, nil
 }
 func (m *MockKabuClient) GetBoardContext(ctx context.Context, symbol string) (*api.BoardResponse, error) {
+	return m.GetBoard(symbol)
+}
+func (m *MockKabuClient) GetBoardForExchangeContext(ctx context.Context, symbol string, exchange api.ExchageType) (*api.BoardResponse, error) {
 	return m.GetBoard(symbol)
 }
 
@@ -916,6 +925,89 @@ func TestMarketGateway_GetPositions_WrapsUnderlyingError(t *testing.T) {
 	}
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("expected GetPositions error to wrap underlying sentinel error, got: %v", err)
+	}
+}
+
+func TestMarketGateway_CheckAndFireIFD_RetriesOnTransientError(t *testing.T) {
+	attempts := 0
+	mockClient := &MockKabuClient{
+		SendOrderFunc: func(req api.OrderRequest) (*api.OrderResponse, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("transient broker lag")
+			}
+			return &api.OrderResponse{OrderId: "ifd-child-ok"}, nil
+		},
+	}
+	gateway := NewMarketGateway(nil, nil)
+	gateway.client = mockClient
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gateway.dispatcher.Start(ctx)
+
+	childTemplate := order.NewOrder("local-child", "7203", order.ACTION_SELL, 2050, 100,
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+		order.WithRequest(&order.OrderRequest{
+			Exchange:        order.EXCHANGE_TOSHO,
+			SecurityType:    order.SECURITY_TYPE_STOCK,
+			MarginTradeType: order.TRADE_TYPE_GENERAL_DAY,
+			AccountType:     order.ACCOUNT_SPECIAL,
+		}),
+	)
+	gateway.ifdMu.Lock()
+	gateway.ifdTracker["parent-1"] = childTemplate
+	gateway.ifdMu.Unlock()
+
+	parentOrd := order.NewOrder("parent-1", "7203", order.ACTION_BUY, 2000, 100)
+	parentOrd.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+	parentOrd.AddExecution(order.Execution{ID: "exec-p1", Price: 2000, Qty: 100})
+
+	// 1回目: 一時エラーで失敗 -> ifdTracker に残り、firedExecutions は未確定であること
+	gateway.checkAndFireIFD(ctx, order.Orders{Orders: []order.Order{*parentOrd}})
+	time.Sleep(250 * time.Millisecond)
+
+	gateway.ifdMu.Lock()
+	_, stillTracked := gateway.ifdTracker["parent-1"]
+	confirmedAfterFail := gateway.firedExecutions["exec-p1"]
+	gateway.ifdMu.Unlock()
+	if !stillTracked || confirmedAfterFail {
+		t.Fatalf("expected parent to remain tracked and exec unconfirmed after transient error (tracked=%v, confirmed=%v)", stillTracked, confirmedAfterFail)
+	}
+
+	// 2回目: 次回ポーリングでリトライ成功 -> firedExecutions が確定し childToParent に登録されること
+	gateway.checkAndFireIFD(ctx, order.Orders{Orders: []order.Order{*parentOrd}})
+	time.Sleep(250 * time.Millisecond)
+
+	gateway.ifdMu.Lock()
+	confirmedAfterRetry := gateway.firedExecutions["exec-p1"]
+	parentID := gateway.childToParent["ifd-child-ok"]
+	gateway.ifdMu.Unlock()
+	if !confirmedAfterRetry || parentID != "parent-1" {
+		t.Fatalf("expected IFD child retry to succeed (confirmed=%v, parentID=%q)", confirmedAfterRetry, parentID)
+	}
+}
+
+func TestMarketGateway_SetDataDir_CreatesCSVInConfiguredDir(t *testing.T) {
+	tempDir := t.TempDir()
+	mockClient := &MockKabuClient{}
+	gateway := NewMarketGateway(nil, api.NewWSClient("ws://127.0.0.1:1/unused"))
+	gateway.client = mockClient
+	gateway.SetDataDir(tempDir)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := gateway.Listen(ctx)
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	cancel()
+	gateway.Close()
+
+	jst := time.FixedZone("JST", 9*60*60)
+	today := time.Now().In(jst).Format("20060102")
+	expectedPath := filepath.Join(tempDir, today, "all_"+today+".csv")
+	if _, err := os.Stat(expectedPath); err != nil {
+		t.Fatalf("expected CSV file in configured dataDir (%s): %v", expectedPath, err)
 	}
 }
 

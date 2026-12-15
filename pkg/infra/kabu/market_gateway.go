@@ -32,8 +32,11 @@ func NewMarketGateway(client *api.KabuClient, wsClient *api.WSClient) *MarketGat
 		childToParent:       make(map[string]string),
 		childClosePositions: make(map[string][]order.ClosePosition),
 		firedExecutions:     make(map[string]bool),
+		inFlightExecutions:  make(map[string]bool),
+		failedExecAttempts:  make(map[string]int),
 		registeredSymbols:   make(map[string]market.ResisterSymbolRequest),
 		shortDisabledUntil:  make(map[string]time.Time),
+		dataDir:             "./data",
 	}
 	kabuProvider := NewKabuHistoricalFeederProvider(m.client)
 	m.dataPool = tick.NewDefaultDataPool(kabuProvider)
@@ -60,6 +63,7 @@ type KabuClientInterface interface {
 	GetSymbolContext(ctx context.Context, symbol string, exchange api.ExchageType) (*api.SymbolSuccess, error)
 	GetBoard(symbol string) (*api.BoardResponse, error)
 	GetBoardContext(ctx context.Context, symbol string) (*api.BoardResponse, error)
+	GetBoardForExchangeContext(ctx context.Context, symbol string, exchange api.ExchageType) (*api.BoardResponse, error)
 }
 
 type MarketGateway struct {
@@ -73,10 +77,12 @@ type MarketGateway struct {
 
 	// IFD tracking fields
 	ifdMu               sync.Mutex
-	ifdTracker          map[string]*order.Order // Key: Parent Order ID -> Value: Child Order
-	childToParent       map[string]string       // Key: Child Broker ID -> Value: Parent Broker ID
+	ifdTracker          map[string]*order.Order          // Key: Parent Order ID -> Value: Child Order
+	childToParent       map[string]string                // Key: Child Broker ID -> Value: Parent Broker ID
 	childClosePositions map[string][]order.ClosePosition // Key: Child Broker ID -> Value: ClosePositions specified
-	firedExecutions     map[string]bool         // Key: Execution ID -> Value: Fired child order
+	firedExecutions     map[string]bool                  // Key: Execution ID -> Value: Confirmed child order sent
+	inFlightExecutions  map[string]bool                  // Key: Execution ID -> Value: Child order currently in-flight
+	failedExecAttempts  map[string]int                   // Key: Execution ID -> Value: Consecutive failed attempts
 
 	// Registered symbols tracking for reconnection
 	regMu             sync.RWMutex
@@ -87,6 +93,16 @@ type MarketGateway struct {
 
 	csvLoggerMu sync.Mutex
 	csvLogger   *storage.CSVLogger
+	dataDir     string
+}
+
+const maxIFDRetryAttempts = 5
+
+// SetDataDir は Tick 収録用 CSV の保存ルートディレクトリを設定します（デフォルト: "./data"）。
+func (m *MarketGateway) SetDataDir(dir string) {
+	m.csvLoggerMu.Lock()
+	defer m.csvLoggerMu.Unlock()
+	m.dataDir = dir
 }
 
 var _ market.MarketGateway = (*MarketGateway)(nil)
@@ -96,7 +112,13 @@ func (m *MarketGateway) Listen(ctx context.Context) (*market.MarketChannels, err
 	// 0. Tick収録用 CSVLogger を同期初期化（ゴルーチン内での log.Fatalf による異常終了を防止）
 	jst := time.FixedZone("JST", 9*60*60)
 	today := time.Now().In(jst).Format("20060102")
-	csvLogger, err := storage.NewCSVLogger("all", today, filepath.Join("./data", today))
+	m.csvLoggerMu.Lock()
+	baseDir := m.dataDir
+	if baseDir == "" {
+		baseDir = "./data"
+	}
+	m.csvLoggerMu.Unlock()
+	csvLogger, err := storage.NewCSVLogger("all", today, filepath.Join(baseDir, today))
 	if err != nil {
 		return nil, fmt.Errorf("CSVロガーの初期化に失敗しました: %w", err)
 	}
@@ -655,28 +677,45 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 
 		// 親注文に紐づく約定をすべてチェック
 		for _, exec := range ord.Executions {
-			// すでにこの約定に対して決済注文を発注済みならスキップ
-			if m.firedExecutions[exec.ID] {
+			// すでに発注成功済み・送信中・リトライ上限超過ならスキップ
+			if m.firedExecutions[exec.ID] || m.inFlightExecutions[exec.ID] || m.failedExecAttempts[exec.ID] >= maxIFDRetryAttempts {
 				continue
 			}
 
 			fmt.Printf("⚡ [MarketGateway] IFD部分約定を検知: 親注文(%s) 約定ID(%s) %.0f株 -> 子注文を即時発注します\n",
 				ord.ID, exec.ID, exec.Qty)
 
-			// 発注済みマーク
+			// 二重送信防止のため送信中・発火中マークを立て、失敗時はロールバックして次回ポーリングで再試行する
+			if m.firedExecutions == nil {
+				m.firedExecutions = make(map[string]bool)
+			}
 			m.firedExecutions[exec.ID] = true
+			if m.inFlightExecutions == nil {
+				m.inFlightExecutions = make(map[string]bool)
+			}
+			m.inFlightExecutions[exec.ID] = true
 
 			// この部分約定専用の決済注文をクローンして作成
 			execChild := m.cloneChildOrderForExecution(childTemplate, exec)
+			execID := exec.ID
 
-			go func(c *order.Order, parentID string) {
+			go func(c *order.Order, parentID string, eid string) {
 				resCh := m.dispatcher.Submit(c.ID, c.Symbol, c, "", 20)
 				res := <-resCh
+				m.ifdMu.Lock()
+				delete(m.inFlightExecutions, eid)
 				if res.Error != nil {
-					fmt.Printf("⚠️ [MarketGateway] 部分決済自動発注失敗 (Symbol: %s, ExecID: %s): %v\n",
-						c.Symbol, exec.ID, res.Error)
+					delete(m.firedExecutions, eid)
+					if m.failedExecAttempts == nil {
+						m.failedExecAttempts = make(map[string]int)
+					}
+					m.failedExecAttempts[eid]++
+					attempts := m.failedExecAttempts[eid]
+					m.ifdMu.Unlock()
+					fmt.Printf("⚠️ [MarketGateway] 部分決済自動発注失敗 (Symbol: %s, ExecID: %s, Attempt: %d/%d): %v\n",
+						c.Symbol, eid, attempts, maxIFDRetryAttempts, res.Error)
 				} else {
-					m.ifdMu.Lock()
+					m.firedExecutions[eid] = true
 					if m.childToParent == nil {
 						m.childToParent = make(map[string]string)
 					}
@@ -691,23 +730,26 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 					m.childClosePositions[res.OrderID] = closePos
 					m.ifdMu.Unlock()
 					fmt.Printf("✅ [MarketGateway] 部分決済自動発注成功 (ID: %s, ExecID: %s)\n",
-						res.OrderID, exec.ID)
+						res.OrderID, eid)
 				}
-			}(execChild, ord.ID)
+			}(execChild, ord.ID, execID)
 		}
 
 		// 親注文が完全に終了（完全約定、キャンセル、失効）し、
-		// かつすべての約定に対して決済を発注し終えたら、トラッカーから削除する
-		if ord.IsCompleted() && m.allExecutionsFired(ord) {
+		// かつすべての約定に対して決済が確定（またはリトライ上限到達）したら、トラッカーから削除する
+		if ord.IsCompleted() && m.allExecutionsResolved(ord) {
 			delete(m.ifdTracker, ord.ID)
 		}
 	}
 }
 
-// allExecutionsFired は親注文のすべての約定に対して、決済注文が発注されたかを判定します
-func (m *MarketGateway) allExecutionsFired(ord order.Order) bool {
+// allExecutionsResolved は親注文のすべての約定に対して、決済注文が確定（またはリトライ上限到達）したかを判定します
+func (m *MarketGateway) allExecutionsResolved(ord order.Order) bool {
 	for _, exec := range ord.Executions {
-		if !m.firedExecutions[exec.ID] {
+		if m.inFlightExecutions[exec.ID] {
+			return false
+		}
+		if !m.firedExecutions[exec.ID] && m.failedExecAttempts[exec.ID] < maxIFDRetryAttempts {
 			return false
 		}
 	}
@@ -847,7 +889,7 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 					// 3. REST API経由での最新板情報強制取得＆DataPool再同期
 					slog.Info("🔄 Synchronizing DataPool via REST API...")
 					for _, req := range reqs {
-						board, err := s.client.GetBoardContext(ctx, req.Symbol)
+						board, err := s.client.GetBoardForExchangeContext(ctx, req.Symbol, s.toBaseKabuExchageType(req.Exchange))
 						if err != nil {
 							slog.Error("❌ Failed to fetch board via REST for sync", slog.String("symbol", req.Symbol), slog.Any("error", err))
 							continue
