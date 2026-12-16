@@ -1,9 +1,7 @@
 package symbol
 
 import (
-	"fmt"
 	"math"
-	"strconv"
 )
 
 // CalcTickSize は価格に応じた最小呼値（ティックサイズ）を計算します
@@ -88,11 +86,7 @@ func (d *Symbol) RoundPrice(price float64) float64 {
 	if tick <= 0 {
 		return price
 	}
-	// math.Round を使って最も近い呼び値の倍数にする
+	// math.Round を使って最も近い呼び値の倍数にし、小数第1位丸めで浮動小数点誤差（例: 418.90000000000003）を除去する（ゼロアロケーション）
 	rounded := math.Round(price/tick) * tick
-	
-	// IEEE754浮動小数点の演算誤差（例: 418.90000000000003）を消去するため、
-	// 小数点以下1桁の文字列表現を経由してクリーンなfloat64を生成する
-	cleanPrice, _ := strconv.ParseFloat(fmt.Sprintf("%.1f", rounded), 64)
-	return cleanPrice
+	return math.Round(rounded*10) / 10
 }
