@@ -37,10 +37,11 @@ type SyncBacktestGateway struct {
 	Latency time.Duration
 
 	currentTime time.Time
-	orderIdx    int
-	orders      map[string]*order.Order
-	orderKeys   []string
-	orderTypes  map[string]order.OrderType
+	orderIdx        int
+	orders          map[string]*order.Order
+	orderKeys       []string
+	activeOrderKeys []string // 未完了注文IDのみ保持し、毎Tickの O(全過去注文数) 走査を回避
+	orderTypes      map[string]order.OrderType
 
 	tickCh  chan tick.Tick
 	orderCh chan order.Orders
@@ -203,6 +204,7 @@ func (g *SyncBacktestGateway) SendOrder(ctx context.Context, input order.SendOrd
 
 	g.orders[orderID] = ord
 	g.orderKeys = append(g.orderKeys, orderID)
+	g.activeOrderKeys = append(g.activeOrderKeys, orderID)
 	g.orderTypes[orderID] = ord.Type
 
 	if g.Latency > 0 {
@@ -302,9 +304,13 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 	}
 
 	executed := false
-	for _, id := range g.orderKeys {
+	hasCompleted := false
+	// インデックスループにすることで、約定時の IFD 子注文追加にも安全に追従する
+	for i := 0; i < len(g.activeOrderKeys); i++ {
+		id := g.activeOrderKeys[i]
 		ord := g.orders[id]
 		if ord.IsCompleted() {
+			hasCompleted = true
 			continue
 		}
 		if ord.Symbol != t.Symbol {
@@ -315,6 +321,7 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 		if g.cancelRequested[id] {
 			if cancelTime, ok := g.cancelActiveAt[id]; !ok || !g.currentTime.Before(cancelTime) {
 				ord.BypassTransition(order.ORDER_STATUS_CANCELED, order.STATE_CLOSED)
+				hasCompleted = true
 				if g.simulateCancelSilent != nil && g.simulateCancelSilent[id] {
 					// 障害注入: キャンセル成功をサイレント化（イベント通知を遮断）
 					continue
@@ -351,6 +358,7 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 			} else {
 				g.executeAll(id, bidPrice)
 			}
+			hasCompleted = true
 			executed = true
 			continue
 		}
@@ -358,22 +366,37 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 		if ord.Action == order.ACTION_BUY {
 			if askPrice < ord.OrderPrice {
 				g.executeAll(id, askPrice)
+				hasCompleted = true
 				executed = true
 			} else if askPrice == ord.OrderPrice {
 				if g.tryExecuteVolume(id, volDelta, askPrice) {
+					hasCompleted = true
 					executed = true
 				}
 			}
 		} else {
 			if bidPrice > ord.OrderPrice {
 				g.executeAll(id, bidPrice)
+				hasCompleted = true
 				executed = true
 			} else if bidPrice == ord.OrderPrice {
 				if g.tryExecuteVolume(id, volDelta, bidPrice) {
+					hasCompleted = true
 					executed = true
 				}
 			}
 		}
+	}
+
+	if hasCompleted {
+		n := 0
+		for _, id := range g.activeOrderKeys {
+			if !g.orders[id].IsCompleted() {
+				g.activeOrderKeys[n] = id
+				n++
+			}
+		}
+		g.activeOrderKeys = g.activeOrderKeys[:n]
 	}
 
 	if executed {

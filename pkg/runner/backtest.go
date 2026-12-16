@@ -590,6 +590,8 @@ func runCustomCSVFeeder(csvPath string, tickChan chan<- tick.Tick) error {
 	for i, col := range header {
 		colIdx[strings.ToLower(strings.TrimSpace(col))] = i
 	}
+	// ヘッダー解析後は行スライスを再利用して大量Tick読み込み時のGC負荷を削減
+	reader.ReuseRecord = true
 	findCol := func(names ...string) int {
 		for _, name := range names {
 			if idx, ok := colIdx[name]; ok {
@@ -643,8 +645,12 @@ func runCustomCSVFeeder(csvPath string, tickChan chan<- tick.Tick) error {
 		bidPrice, _ := strconv.ParseFloat(record[7], 64)
 		bidQty, _ := strconv.ParseFloat(record[8], 64)
 
-		var sellBoard []tick.Quote
-		var buyBoard []tick.Quote
+		boardCap := 1
+		if len(record) >= 46 {
+			boardCap = 10
+		}
+		sellBoard := make([]tick.Quote, 0, boardCap)
+		buyBoard := make([]tick.Quote, 0, boardCap)
 		// 本番（MarketGateway.toTick）と一致させるため、最良気配（1本目）を先頭（index 0）に格納する
 		if askPrice > 0 {
 			sellBoard = append(sellBoard, tick.Quote{Price: askPrice, Qty: askQty})
