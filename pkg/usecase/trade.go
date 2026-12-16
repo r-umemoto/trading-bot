@@ -112,6 +112,11 @@ func (u *TradeUseCase) Start(ctx context.Context, chs *market.MarketChannels) {
 
 // runOperationEventLoop は特定の作戦のイベントループを非同期に監視します
 func (u *TradeUseCase) runOperationEventLoop(ctx context.Context, op sniper.Operation, tickCh <-chan tick.Tick, orderCh <-chan order.Orders) {
+	// ゾンビ注文監視（2秒〜10秒タイムアウト）は毎Tickで全注文をクローンせず1秒周期で実行する
+	// （閑散銘柄でTickが途絶えても定期検知できる利点も兼ねる）
+	zombieTicker := time.NewTicker(1 * time.Second)
+	defer zombieTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -122,10 +127,11 @@ func (u *TradeUseCase) runOperationEventLoop(ctx context.Context, op sniper.Oper
 			for _, act := range actions {
 				go u.fire(ctx, op, act.SniperID, act.Bullet)
 			}
-			// ゾンビ注文（キャンセル応答なしで膠着状態の注文）の自動監視と自己修復
-			u.checkZombieOrders(ctx, op)
 		case ords := <-orderCh:
 			op.UpdateOrders(ords)
+		case <-zombieTicker.C:
+			// ゾンビ注文（キャンセル応答なしで膠着状態の注文）の自動監視と自己修復
+			u.checkZombieOrders(ctx, op)
 		}
 	}
 }
