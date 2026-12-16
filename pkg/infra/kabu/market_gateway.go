@@ -799,7 +799,8 @@ func (m *MarketGateway) Close() {
 }
 
 func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.CSVLogger) {
-	rawCh := make(chan api.PushMessage)
+	// 寄り付き直後などのバースト受信時に PushTick 処理がソケット読み取りをブロックしないようバッファを持たせる
+	rawCh := make(chan api.PushMessage, 4096)
 
 	// 🔄 変換層（アダプター処理）
 	go func() {
