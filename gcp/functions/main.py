@@ -1,4 +1,7 @@
+import datetime
+import json
 import os
+import statistics
 import tweepy
 import functions_framework
 from google.events.cloud import firestore as firestoredata
@@ -336,5 +339,225 @@ def generate_weekly_tweet(weekly_report):
     if _x_weighted_length(text) > 275:
         text = _truncate_to_x_limit(text, 275)
     return text
+
+
+_JST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def resolve_target_week(ref_date):
+    """基準日 (date) から対象週の (week_id, week_start_date, week_end_date) を返す。
+    月〜金ならその週の月〜金、土・日なら直前の月〜金を対象とする。
+    """
+    weekday = ref_date.weekday()  # Mon=0 .. Sun=6
+    if weekday >= 5:
+        monday = ref_date - datetime.timedelta(days=weekday)
+    else:
+        monday = ref_date - datetime.timedelta(days=weekday)
+    friday = monday + datetime.timedelta(days=4)
+    iso_year, iso_week, _ = monday.isocalendar()
+    week_id = f"{iso_year}-W{iso_week:02d}"
+    return week_id, monday, friday
+
+
+def aggregate_weekly_health(week_reports, month_reports, week_id, week_start, week_end):
+    """Firestore の日次レポート辞書リストから週次健全性サマリーとツイート文を生成する。"""
+    weekly_pnl = 0.0
+    trades = wins = losses = draws = 0
+    slip_meds = []
+    lat_meds = []
+    edge_weighted_sum = 0.0
+    edge_weight_total = 0
+
+    for rep in week_reports:
+        total = rep.get("total") or {}
+        weekly_pnl += _to_float(total.get("total_pnl", 0.0))
+        trades += _to_int(total.get("trades", 0))
+        wins += _to_int(total.get("wins", 0))
+        losses += _to_int(total.get("losses", 0))
+        draws += _to_int(total.get("draws", 0))
+
+        ex = rep.get("execution")
+        if isinstance(ex, dict) and (_to_int(ex.get("fills", 0)) > 0 or _to_int(ex.get("completed_trades", 0)) > 0):
+            slip_meds.append(_to_float(ex.get("slippage_median_bps", 0.0)))
+            lat_meds.append(_to_float(ex.get("latency_median_ms", 0.0)))
+            ct = _to_int(ex.get("completed_trades", 0))
+            if ct > 0:
+                edge_weighted_sum += _to_float(ex.get("edge_bps", 0.0)) * ct
+                edge_weight_total += ct
+
+    monthly_pnl = 0.0
+    for rep in month_reports:
+        total = rep.get("total") or {}
+        monthly_pnl += _to_float(total.get("total_pnl", 0.0))
+
+    med_slip = statistics.median(slip_meds) if slip_meds else None
+    med_lat = statistics.median(lat_meds) if lat_meds else None
+    avg_edge_bps = (edge_weighted_sum / edge_weight_total) if edge_weight_total > 0 else None
+
+    warnings = []
+    if med_slip is not None and med_slip > 5.0:
+        warnings.append("スリッページ悪化注意")
+    if med_lat is not None and med_lat > 400.0:
+        warnings.append("レイテンシ遅延注意")
+    if trades == 0 and len(week_reports) > 0:
+        warnings.append("週間取引0件")
+
+    if warnings:
+        status = "WARNING"
+        verdict = "⚠️" + " / ".join(warnings)
+    else:
+        status = "HEALTHY"
+        verdict = "執行品質・稼働とも異常なし✅"
+
+    period_short = f"{week_start.month}/{week_start.day}〜{week_end.month}/{week_end.day}"
+    w_sign = "+" if weekly_pnl >= 0 else ""
+    m_sign = "+" if monthly_pnl >= 0 else ""
+
+    if trades > 0:
+        rec = f"{trades}戦 {wins}勝{losses}敗"
+        if draws > 0:
+            rec += f"{draws}分"
+    else:
+        rec = "取引なし"
+
+    lines = [
+        f"📊週次BOT健全性チェック ({period_short})",
+        f"週間損益: {w_sign}{weekly_pnl:,.0f}円 ({rec})",
+        f"{week_end.month}月累計: {m_sign}{monthly_pnl:,.0f}円 ({len(month_reports)}営業日)",
+    ]
+    if avg_edge_bps is not None:
+        lines.append(f"📈期待値: {_format_signed(avg_edge_bps, 1)}bps")
+    if med_slip is not None and med_lat is not None:
+        lines.append(
+            f"⚡執行: スリップ {_format_signed(med_slip, 2)}bps / 遅延 {med_lat:.0f}ms"
+        )
+    lines.append(f"🩺診断: {verdict}")
+    lines.append("")
+    lines.append("#シストレ #自動売買")
+
+    tweet = "\n".join(lines)
+    if _x_weighted_length(tweet) > 270:
+        tweet_no_hash = tweet.split("#")[0].strip()
+        if _x_weighted_length(tweet_no_hash) <= 270:
+            tweet = tweet_no_hash
+        else:
+            tweet = _truncate_to_x_limit(tweet_no_hash, 270)
+
+    summary = {
+        "week_id": week_id,
+        "period": f"{week_start.isoformat()}..{week_end.isoformat()}",
+        "trading_days": len(week_reports),
+        "weekly_pnl": weekly_pnl,
+        "trades": trades,
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "monthly_pnl": monthly_pnl,
+        "monthly_days": len(month_reports),
+        "median_slippage_bps": med_slip,
+        "median_latency_ms": med_lat,
+        "avg_edge_bps": avg_edge_bps,
+        "status": status,
+        "verdict": verdict,
+    }
+    return summary, tweet
+
+
+@functions_framework.http
+def weekly_health_report(request):
+    """Cloud Scheduler から毎週土曜 09:00 JST に呼ばれる HTTP Cloud Function。
+    Firestore の daily_reports を集計して週次健全性ツイートを X に投稿し、
+    重複防止のため weekly_reports/{week_id} に記録する。
+    """
+    from google.cloud import firestore as gcfirestore
+
+    args = request.args if request and hasattr(request, "args") else {}
+    dry_run = str(args.get("dry_run", "")).lower() in ("1", "true", "yes")
+    date_param = args.get("date")
+    if date_param:
+        try:
+            ref_date = datetime.date.fromisoformat(date_param)
+        except ValueError:
+            return (json.dumps({"error": f"invalid date: {date_param}"}), 400, {"Content-Type": "application/json"})
+    else:
+        ref_date = datetime.datetime.now(_JST).date()
+
+    week_id, week_start, week_end = resolve_target_week(ref_date)
+    month_start = week_end.replace(day=1)
+    query_start = min(week_start, month_start)
+
+    db = gcfirestore.Client()
+
+    # 重複投稿チェック（dry_run 以外）
+    weekly_doc_ref = db.collection("weekly_reports").document(week_id)
+    if not dry_run and weekly_doc_ref.get().exists:
+        msg = {"status": "skipped", "reason": "already_posted", "week_id": week_id}
+        print(f"Weekly report already posted: {week_id}")
+        return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+
+    # daily_reports から対象期間のドキュメントを取得（ドキュメントIDが YYYY-MM-DD 形式）
+    docs = (
+        db.collection("daily_reports")
+        .where("date", ">=", query_start.isoformat())
+        .where("date", "<=", week_end.isoformat())
+        .stream()
+    )
+
+    week_reports = []
+    month_reports = []
+    target_month_prefix = week_end.strftime("%Y-%m")
+    for doc in docs:
+        data = doc.to_dict() or {}
+        d_str = data.get("date") or doc.id
+        if week_start.isoformat() <= d_str <= week_end.isoformat():
+            week_reports.append(data)
+        if d_str.startswith(target_month_prefix) and d_str <= week_end.isoformat():
+            month_reports.append(data)
+
+    if not week_reports:
+        msg = {
+            "status": "skipped",
+            "reason": "no_trading_days",
+            "week_id": week_id,
+            "period": f"{week_start.isoformat()}..{week_end.isoformat()}",
+        }
+        print(f"No daily reports found for {week_id}. Skipping tweet.")
+        return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+
+    summary, tweet_text = aggregate_weekly_health(
+        week_reports, month_reports, week_id, week_start, week_end
+    )
+
+    result = {
+        "dry_run": dry_run,
+        "week_id": week_id,
+        "weighted_length": _x_weighted_length(tweet_text),
+        "tweet_text": tweet_text,
+        "summary": summary,
+    }
+
+    if dry_run:
+        print(f"[DRY-RUN] Weekly tweet ({week_id}): {tweet_text.replace(chr(10), ' | ')}")
+        return (json.dumps(result, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+
+    try:
+        client = get_x_client()
+        response = client.create_tweet(text=tweet_text)
+        tweet_id = response.data["id"]
+        print(f"Successfully tweeted weekly report ({week_id})! Tweet ID: {tweet_id}")
+    except Exception as e:
+        print(f"Error during weekly tweeting: {e}")
+        return (json.dumps({"error": str(e)}), 500, {"Content-Type": "application/json"})
+
+    weekly_doc_ref.set({
+        "week_id": week_id,
+        "report_type": "weekly",
+        "tweet_id": str(tweet_id),
+        "tweet_text": tweet_text,
+        "summary": summary,
+        "created_at": datetime.datetime.now(_JST).isoformat(),
+    })
+    result["tweet_id"] = str(tweet_id)
+    return (json.dumps(result, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
 

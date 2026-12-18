@@ -10,6 +10,7 @@ if "tweepy" not in sys.modules:
 if "functions_framework" not in sys.modules:
     ff = types.ModuleType("functions_framework")
     ff.cloud_event = lambda fn: fn
+    ff.http = lambda fn: fn
     sys.modules["functions_framework"] = ff
 if "google.events.cloud" not in sys.modules:
     google_mod = types.ModuleType("google")
@@ -145,6 +146,59 @@ class TestGenerateTweet(unittest.TestCase):
 
     def test_weekly_report_empty_returns_empty(self):
         self.assertEqual(main.generate_weekly_tweet({"report_type": "weekly", "tweet_text": "   "}), "")
+
+    def test_resolve_target_week_saturday(self):
+        import datetime
+        week_id, start, end = main.resolve_target_week(datetime.date(2026, 12, 19))
+        self.assertEqual(week_id, "2026-W51")
+        self.assertEqual(start, datetime.date(2026, 12, 14))
+        self.assertEqual(end, datetime.date(2026, 12, 18))
+
+    def test_aggregate_weekly_health_healthy(self):
+        import datetime
+        week_reps = [
+            {
+                "date": "2026-12-16",
+                "total": {"trades": 8, "wins": 1, "losses": 7, "draws": 0, "total_pnl": -9500.0},
+                "execution": {"fills": 8, "completed_trades": 8, "edge_bps": -15.0, "slippage_median_bps": 0.0, "latency_median_ms": 120.0},
+            },
+            {
+                "date": "2026-12-17",
+                "total": {"trades": 7, "wins": 3, "losses": 3, "draws": 1, "total_pnl": 2350.0},
+                "execution": {"fills": 7, "completed_trades": 7, "edge_bps": 10.0, "slippage_median_bps": 0.5, "latency_median_ms": 140.0},
+            },
+        ]
+        month_reps = week_reps + [
+            {"date": "2026-12-10", "total": {"trades": 6, "wins": 5, "losses": 1, "draws": 0, "total_pnl": 16000.0}},
+        ]
+        summary, tweet = main.aggregate_weekly_health(
+            week_reps, month_reps, "2026-W51", datetime.date(2026, 12, 14), datetime.date(2026, 12, 18)
+        )
+        self.assertEqual(summary["status"], "HEALTHY")
+        self.assertEqual(summary["weekly_pnl"], -7150.0)
+        self.assertEqual(summary["monthly_pnl"], 8850.0)
+        self.assertLessEqual(main._x_weighted_length(tweet), 270)
+        self.assertIn("📊週次BOT健全性チェック (12/14〜12/18)", tweet)
+        self.assertIn("週間損益: -7,150円 (15戦 4勝10敗1分)", tweet)
+        self.assertIn("12月累計: +8,850円 (3営業日)", tweet)
+        self.assertIn("異常なし✅", tweet)
+        self.assertIn("#シストレ #自動売買", tweet)
+
+    def test_aggregate_weekly_health_warning_on_high_slippage(self):
+        import datetime
+        week_reps = [
+            {
+                "date": "2026-12-17",
+                "total": {"trades": 5, "wins": 2, "losses": 3, "draws": 0, "total_pnl": -1000.0},
+                "execution": {"fills": 5, "completed_trades": 5, "edge_bps": -5.0, "slippage_median_bps": 8.5, "latency_median_ms": 450.0},
+            },
+        ]
+        summary, tweet = main.aggregate_weekly_health(
+            week_reps, week_reps, "2026-W51", datetime.date(2026, 12, 14), datetime.date(2026, 12, 18)
+        )
+        self.assertEqual(summary["status"], "WARNING")
+        self.assertIn("スリッページ悪化注意", tweet)
+        self.assertIn("レイテンシ遅延注意", tweet)
 
 
 if __name__ == "__main__":
