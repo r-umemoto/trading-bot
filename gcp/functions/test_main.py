@@ -156,49 +156,59 @@ class TestGenerateTweet(unittest.TestCase):
 
     def test_aggregate_weekly_health_healthy(self):
         import datetime
+        syms_ok = [{"name": f"S{i}", "trades": 1 if i < 4 else 0} for i in range(12)]
         week_reps = [
             {
                 "date": "2026-12-16",
-                "total": {"trades": 8, "wins": 1, "losses": 7, "draws": 0, "total_pnl": -9500.0},
-                "execution": {"fills": 8, "completed_trades": 8, "edge_bps": -15.0, "slippage_median_bps": 0.0, "latency_median_ms": 120.0},
+                "total": {"trades": 8, "wins": 4, "losses": 4, "draws": 0, "total_pnl": 2500.0},
+                "symbols": syms_ok,
+                "execution": {"fills": 8, "completed_trades": 8, "edge_bps": 12.0, "slippage_median_bps": 0.0, "latency_median_ms": 120.0},
             },
             {
                 "date": "2026-12-17",
-                "total": {"trades": 7, "wins": 3, "losses": 3, "draws": 1, "total_pnl": 2350.0},
-                "execution": {"fills": 7, "completed_trades": 7, "edge_bps": 10.0, "slippage_median_bps": 0.5, "latency_median_ms": 140.0},
+                "total": {"trades": 7, "wins": 4, "losses": 2, "draws": 1, "total_pnl": 3500.0},
+                "symbols": syms_ok,
+                "execution": {"fills": 7, "completed_trades": 7, "edge_bps": 18.0, "slippage_median_bps": 0.5, "latency_median_ms": 140.0},
             },
         ]
-        month_reps = week_reps + [
-            {"date": "2026-12-10", "total": {"trades": 6, "wins": 5, "losses": 1, "draws": 0, "total_pnl": 16000.0}},
+        rolling_reps = week_reps + [
+            {
+                "date": "2026-12-10",
+                "total": {"trades": 6, "wins": 5, "losses": 1, "draws": 0, "total_pnl": 16000.0},
+                "symbols": syms_ok,
+                "execution": {"fills": 6, "completed_trades": 6, "edge_bps": 40.0, "slippage_median_bps": 0.0, "latency_median_ms": 110.0},
+            },
         ]
         summary, tweet = main.aggregate_weekly_health(
-            week_reps, month_reps, "2026-W51", datetime.date(2026, 12, 14), datetime.date(2026, 12, 18)
+            week_reps, rolling_reps, "2026-W51", datetime.date(2026, 12, 14), datetime.date(2026, 12, 18)
         )
         self.assertEqual(summary["status"], "HEALTHY")
-        self.assertEqual(summary["weekly_pnl"], -7150.0)
-        self.assertEqual(summary["monthly_pnl"], 8850.0)
         self.assertLessEqual(main._x_weighted_length(tweet), 270)
-        self.assertIn("📊週次BOT健全性チェック (12/14〜12/18)", tweet)
-        self.assertIn("週間損益: -7,150円 (15戦 4勝10敗1分)", tweet)
-        self.assertIn("12月累計: +8,850円 (3営業日)", tweet)
-        self.assertIn("異常なし✅", tweet)
+        self.assertIn("🩺週次BOT健全性 (12/14〜12/18)", tweet)
+        self.assertIn("📈エッジ(直近3日):", tweet)
+        self.assertIn("🎯選定: 平均12.0銘柄(最小12) / 発火33%", tweet)
+        self.assertIn("エッジ・選定・執行とも健全✅", tweet)
         self.assertIn("#シストレ #自動売買", tweet)
 
-    def test_aggregate_weekly_health_warning_on_high_slippage(self):
+    def test_aggregate_weekly_health_warnings(self):
         import datetime
+        syms_low = [{"name": f"S{i}", "trades": 0} for i in range(5)]
         week_reps = [
             {
                 "date": "2026-12-17",
-                "total": {"trades": 5, "wins": 2, "losses": 3, "draws": 0, "total_pnl": -1000.0},
-                "execution": {"fills": 5, "completed_trades": 5, "edge_bps": -5.0, "slippage_median_bps": 8.5, "latency_median_ms": 450.0},
+                "total": {"trades": 16, "wins": 4, "losses": 12, "draws": 0, "total_pnl": -5000.0},
+                "symbols": syms_low,
+                "execution": {"fills": 16, "completed_trades": 16, "edge_bps": -12.0, "slippage_median_bps": 8.5, "latency_median_ms": 450.0},
             },
         ]
         summary, tweet = main.aggregate_weekly_health(
             week_reps, week_reps, "2026-W51", datetime.date(2026, 12, 14), datetime.date(2026, 12, 18)
         )
         self.assertEqual(summary["status"], "WARNING")
-        self.assertIn("スリッページ悪化注意", tweet)
-        self.assertIn("レイテンシ遅延注意", tweet)
+        self.assertIn("エッジ低下", tweet)
+        self.assertIn("銘柄不足(5)", tweet)
+        self.assertIn("スリップ悪化", tweet)
+        self.assertIn("遅延悪化", tweet)
 
 
 if __name__ == "__main__":

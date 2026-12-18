@@ -359,79 +359,120 @@ def resolve_target_week(ref_date):
     return week_id, monday, friday
 
 
-def aggregate_weekly_health(week_reports, month_reports, week_id, week_start, week_end):
-    """Firestore の日次レポート辞書リストから週次健全性サマリーとツイート文を生成する。"""
-    weekly_pnl = 0.0
-    trades = wins = losses = draws = 0
-    slip_meds = []
-    lat_meds = []
-    edge_weighted_sum = 0.0
-    edge_weight_total = 0
+def aggregate_weekly_health(week_reports, rolling_reports, week_id, week_start, week_end):
+    """Firestore の日次レポート辞書リストから
+    「戦略エッジ健全性」「銘柄選定健全性」「執行品質」を診断し、週次ツイート文を生成する。
+    """
+    def _calc_window(reps):
+        trades = wins = losses = draws = 0
+        total_pnl = 0.0
+        slip_meds = []
+        lat_meds = []
+        edge_wsum = 0.0
+        edge_wtot = 0
+        sym_counts = []
+        active_sym_total = 0
+        fired_sym_total = 0
+        for rep in reps:
+            total = rep.get("total") or {}
+            total_pnl += _to_float(total.get("total_pnl", 0.0))
+            trades += _to_int(total.get("trades", 0))
+            wins += _to_int(total.get("wins", 0))
+            losses += _to_int(total.get("losses", 0))
+            draws += _to_int(total.get("draws", 0))
 
-    for rep in week_reports:
-        total = rep.get("total") or {}
-        weekly_pnl += _to_float(total.get("total_pnl", 0.0))
-        trades += _to_int(total.get("trades", 0))
-        wins += _to_int(total.get("wins", 0))
-        losses += _to_int(total.get("losses", 0))
-        draws += _to_int(total.get("draws", 0))
+            syms = rep.get("symbols")
+            if isinstance(syms, list) and len(syms) > 0:
+                sym_counts.append(len(syms))
+                active_sym_total += len(syms)
+                fired_sym_total += sum(
+                    1 for s in syms if isinstance(s, dict) and _to_int(s.get("trades", 0)) > 0
+                )
 
-        ex = rep.get("execution")
-        if isinstance(ex, dict) and (_to_int(ex.get("fills", 0)) > 0 or _to_int(ex.get("completed_trades", 0)) > 0):
-            slip_meds.append(_to_float(ex.get("slippage_median_bps", 0.0)))
-            lat_meds.append(_to_float(ex.get("latency_median_ms", 0.0)))
-            ct = _to_int(ex.get("completed_trades", 0))
-            if ct > 0:
-                edge_weighted_sum += _to_float(ex.get("edge_bps", 0.0)) * ct
-                edge_weight_total += ct
+            ex = rep.get("execution")
+            if isinstance(ex, dict) and (_to_int(ex.get("fills", 0)) > 0 or _to_int(ex.get("completed_trades", 0)) > 0):
+                slip_meds.append(_to_float(ex.get("slippage_median_bps", 0.0)))
+                lat_meds.append(_to_float(ex.get("latency_median_ms", 0.0)))
+                ct = _to_int(ex.get("completed_trades", 0))
+                if ct > 0:
+                    edge_wsum += _to_float(ex.get("edge_bps", 0.0)) * ct
+                    edge_wtot += ct
 
-    monthly_pnl = 0.0
-    for rep in month_reports:
-        total = rep.get("total") or {}
-        monthly_pnl += _to_float(total.get("total_pnl", 0.0))
+        wr = (wins / trades * 100.0) if trades > 0 else 0.0
+        avg_pnl = (total_pnl / trades) if trades > 0 else 0.0
+        med_slip = statistics.median(slip_meds) if slip_meds else None
+        med_lat = statistics.median(lat_meds) if lat_meds else None
+        edge_bps = (edge_wsum / edge_wtot) if edge_wtot > 0 else None
+        avg_syms = (sum(sym_counts) / len(sym_counts)) if sym_counts else None
+        min_syms = min(sym_counts) if sym_counts else None
+        fire_rate = (fired_sym_total / active_sym_total * 100.0) if active_sym_total > 0 else None
+        return {
+            "days": len(reps),
+            "trades": trades,
+            "wins": wins,
+            "losses": losses,
+            "draws": draws,
+            "win_rate": wr,
+            "total_pnl": total_pnl,
+            "avg_pnl": avg_pnl,
+            "edge_bps": edge_bps,
+            "edge_samples": edge_wtot,
+            "median_slippage_bps": med_slip,
+            "median_latency_ms": med_lat,
+            "avg_symbols": avg_syms,
+            "min_symbols": min_syms,
+            "fire_rate_pct": fire_rate,
+        }
 
-    med_slip = statistics.median(slip_meds) if slip_meds else None
-    med_lat = statistics.median(lat_meds) if lat_meds else None
-    avg_edge_bps = (edge_weighted_sum / edge_weight_total) if edge_weight_total > 0 else None
+    wk = _calc_window(week_reports)
+    rl = _calc_window(rolling_reports)
 
     warnings = []
-    if med_slip is not None and med_slip > 5.0:
-        warnings.append("スリッページ悪化注意")
-    if med_lat is not None and med_lat > 400.0:
-        warnings.append("レイテンシ遅延注意")
-    if trades == 0 and len(week_reports) > 0:
-        warnings.append("週間取引0件")
+    # 1. 戦略エッジ劣化チェック（直近ローリングで十分なサンプルがあるのに負の期待値）
+    if rl["edge_samples"] >= 15 and rl["edge_bps"] is not None and rl["edge_bps"] < 0:
+        warnings.append("エッジ低下")
+    elif rl["trades"] >= 20 and rl["total_pnl"] < 0:
+        warnings.append("長期期待値負")
+    # 2. 銘柄選定の厚み・発火率チェック
+    if wk["min_symbols"] is not None and wk["min_symbols"] < 8:
+        warnings.append(f"銘柄不足({wk['min_symbols']})")
+    if wk["fire_rate_pct"] is not None and wk["fire_rate_pct"] < 15.0 and wk["days"] >= 3:
+        warnings.append(f"発火低迷({wk['fire_rate_pct']:.0f}%)")
+    # 3. 執行品質チェック
+    if wk["median_slippage_bps"] is not None and wk["median_slippage_bps"] > 5.0:
+        warnings.append("スリップ悪化")
+    if wk["median_latency_ms"] is not None and wk["median_latency_ms"] > 400.0:
+        warnings.append("遅延悪化")
 
     if warnings:
         status = "WARNING"
         verdict = "⚠️" + " / ".join(warnings)
     else:
         status = "HEALTHY"
-        verdict = "執行品質・稼働とも異常なし✅"
+        verdict = "エッジ・選定・執行とも健全✅"
 
     period_short = f"{week_start.month}/{week_start.day}〜{week_end.month}/{week_end.day}"
-    w_sign = "+" if weekly_pnl >= 0 else ""
-    m_sign = "+" if monthly_pnl >= 0 else ""
 
-    if trades > 0:
-        rec = f"{trades}戦 {wins}勝{losses}敗"
-        if draws > 0:
-            rec += f"{draws}分"
+    lines = [f"🩺週次BOT健全性 ({period_short})"]
+
+    # 戦略エッジ（長期ローリング vs 今週）
+    rl_edge_str = f"{_format_signed(rl['edge_bps'], 1)}bps" if rl["edge_bps"] is not None else f"{rl['avg_pnl']:+,.0f}円/戦"
+    lines.append(f"📈エッジ(直近{rl['days']}日): {rl_edge_str} / 勝率{rl['win_rate']:.1f}% ({rl['trades']}戦)")
+    if wk["edge_bps"] is not None:
+        lines.append(f"└ 今週: {_format_signed(wk['edge_bps'], 1)}bps / 勝率{wk['win_rate']:.1f}% ({wk['trades']}戦)")
     else:
-        rec = "取引なし"
+        lines.append(f"└ 今週: {wk['avg_pnl']:+,.0f}円/戦 / 勝率{wk['win_rate']:.1f}% ({wk['trades']}戦)")
 
-    lines = [
-        f"📊週次BOT健全性チェック ({period_short})",
-        f"週間損益: {w_sign}{weekly_pnl:,.0f}円 ({rec})",
-        f"{week_end.month}月累計: {m_sign}{monthly_pnl:,.0f}円 ({len(month_reports)}営業日)",
-    ]
-    if avg_edge_bps is not None:
-        lines.append(f"📈期待値: {_format_signed(avg_edge_bps, 1)}bps")
-    if med_slip is not None and med_lat is not None:
-        lines.append(
-            f"⚡執行: スリップ {_format_signed(med_slip, 2)}bps / 遅延 {med_lat:.0f}ms"
-        )
-    lines.append(f"🩺診断: {verdict}")
+    # 銘柄選定
+    if wk["avg_symbols"] is not None:
+        fire_str = f" / 発火{wk['fire_rate_pct']:.0f}%" if wk["fire_rate_pct"] is not None else ""
+        lines.append(f"🎯選定: 平均{wk['avg_symbols']:.1f}銘柄(最小{wk['min_symbols']}){fire_str}")
+
+    # 執行品質
+    if wk["median_slippage_bps"] is not None and wk["median_latency_ms"] is not None:
+        lines.append(f"⚡執行: スリップ{_format_signed(wk['median_slippage_bps'], 2)}bps / 遅延{wk['median_latency_ms']:.0f}ms")
+
+    lines.append(f"判定: {verdict}")
     lines.append("")
     lines.append("#シストレ #自動売買")
 
@@ -446,17 +487,8 @@ def aggregate_weekly_health(week_reports, month_reports, week_id, week_start, we
     summary = {
         "week_id": week_id,
         "period": f"{week_start.isoformat()}..{week_end.isoformat()}",
-        "trading_days": len(week_reports),
-        "weekly_pnl": weekly_pnl,
-        "trades": trades,
-        "wins": wins,
-        "losses": losses,
-        "draws": draws,
-        "monthly_pnl": monthly_pnl,
-        "monthly_days": len(month_reports),
-        "median_slippage_bps": med_slip,
-        "median_latency_ms": med_lat,
-        "avg_edge_bps": avg_edge_bps,
+        "week": wk,
+        "rolling": rl,
         "status": status,
         "verdict": verdict,
     }
@@ -466,7 +498,8 @@ def aggregate_weekly_health(week_reports, month_reports, week_id, week_start, we
 @functions_framework.http
 def weekly_health_report(request):
     """Cloud Scheduler から毎週土曜 09:00 JST に呼ばれる HTTP Cloud Function。
-    Firestore の daily_reports を集計して週次健全性ツイートを X に投稿し、
+    Firestore の daily_reports（直近20営業日＋今週）を集計して、
+    戦略エッジ・銘柄選定・執行品質の健全性ツイートを X に投稿し、
     重複防止のため weekly_reports/{week_id} に記録する。
     """
     from google.cloud import firestore as gcfirestore
@@ -483,8 +516,8 @@ def weekly_health_report(request):
         ref_date = datetime.datetime.now(_JST).date()
 
     week_id, week_start, week_end = resolve_target_week(ref_date)
-    month_start = week_end.replace(day=1)
-    query_start = min(week_start, month_start)
+    # 直近20営業日分を確実にカバーするため45日前から取得
+    query_start = week_end - datetime.timedelta(days=45)
 
     db = gcfirestore.Client()
 
@@ -495,7 +528,6 @@ def weekly_health_report(request):
         print(f"Weekly report already posted: {week_id}")
         return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
-    # daily_reports から対象期間のドキュメントを取得（ドキュメントIDが YYYY-MM-DD 形式）
     docs = (
         db.collection("daily_reports")
         .where("date", ">=", query_start.isoformat())
@@ -503,16 +535,19 @@ def weekly_health_report(request):
         .stream()
     )
 
-    week_reports = []
-    month_reports = []
-    target_month_prefix = week_end.strftime("%Y-%m")
+    all_reports = []
     for doc in docs:
         data = doc.to_dict() or {}
         d_str = data.get("date") or doc.id
-        if week_start.isoformat() <= d_str <= week_end.isoformat():
-            week_reports.append(data)
-        if d_str.startswith(target_month_prefix) and d_str <= week_end.isoformat():
-            month_reports.append(data)
+        data["date"] = d_str
+        all_reports.append(data)
+
+    all_reports.sort(key=lambda r: r.get("date", ""))
+    rolling_reports = all_reports[-20:]
+    week_reports = [
+        r for r in all_reports
+        if week_start.isoformat() <= r.get("date", "") <= week_end.isoformat()
+    ]
 
     if not week_reports:
         msg = {
@@ -525,7 +560,7 @@ def weekly_health_report(request):
         return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
     summary, tweet_text = aggregate_weekly_health(
-        week_reports, month_reports, week_id, week_start, week_end
+        week_reports, rolling_reports, week_id, week_start, week_end
     )
 
     result = {
