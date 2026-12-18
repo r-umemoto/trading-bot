@@ -10,6 +10,7 @@ if "tweepy" not in sys.modules:
 if "functions_framework" not in sys.modules:
     ff = types.ModuleType("functions_framework")
     ff.cloud_event = lambda fn: fn
+    ff.http = lambda fn: fn
     sys.modules["functions_framework"] = ff
 if "google.events.cloud" not in sys.modules:
     google_mod = types.ModuleType("google")
@@ -121,6 +122,93 @@ class TestGenerateTweet(unittest.TestCase):
         self.assertIn("💰本日損益: +4,200円 (5戦 3勝2敗)", tweet)
         self.assertNotIn("stage_action_long", tweet)
         self.assertNotIn("📈エッジ", tweet)
+
+    def test_weekly_report_tweet(self):
+        report = {
+            "report_type": "weekly",
+            "week_id": "2026-W51",
+            "tweet_text": "📊週次健全性チェック (12/14〜12/18)\n週間損益: +12,350円\n執行品質: スリップ 0.0bps / 遅延 120ms\n異常なし✅\n\n#シストレ #自動売買",
+        }
+        tweet = main.generate_weekly_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 275)
+        self.assertIn("週次健全性チェック", tweet)
+        self.assertIn("#シストレ #自動売買", tweet)
+
+    def test_weekly_report_truncates_over_limit(self):
+        report = {
+            "report_type": "weekly",
+            "week_id": "2026-W51",
+            "tweet_text": "あ" * 200,
+        }
+        tweet = main.generate_weekly_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 275)
+        self.assertTrue(tweet.endswith("..."))
+
+    def test_weekly_report_empty_returns_empty(self):
+        self.assertEqual(main.generate_weekly_tweet({"report_type": "weekly", "tweet_text": "   "}), "")
+
+    def test_resolve_target_week_saturday(self):
+        import datetime
+        week_id, start, end = main.resolve_target_week(datetime.date(2026, 12, 19))
+        self.assertEqual(week_id, "2026-W51")
+        self.assertEqual(start, datetime.date(2026, 12, 14))
+        self.assertEqual(end, datetime.date(2026, 12, 18))
+
+    def test_aggregate_weekly_health_healthy(self):
+        import datetime
+        syms_ok = [{"name": f"S{i}", "trades": 1 if i < 4 else 0} for i in range(12)]
+        week_reps = [
+            {
+                "date": "2026-12-16",
+                "total": {"trades": 8, "wins": 4, "losses": 4, "draws": 0, "total_pnl": 2500.0},
+                "symbols": syms_ok,
+                "execution": {"fills": 8, "completed_trades": 8, "edge_bps": 12.0, "slippage_median_bps": 0.0, "latency_median_ms": 120.0},
+            },
+            {
+                "date": "2026-12-17",
+                "total": {"trades": 7, "wins": 4, "losses": 2, "draws": 1, "total_pnl": 3500.0},
+                "symbols": syms_ok,
+                "execution": {"fills": 7, "completed_trades": 7, "edge_bps": 18.0, "slippage_median_bps": 0.5, "latency_median_ms": 140.0},
+            },
+        ]
+        rolling_reps = week_reps + [
+            {
+                "date": "2026-12-10",
+                "total": {"trades": 6, "wins": 5, "losses": 1, "draws": 0, "total_pnl": 16000.0},
+                "symbols": syms_ok,
+                "execution": {"fills": 6, "completed_trades": 6, "edge_bps": 40.0, "slippage_median_bps": 0.0, "latency_median_ms": 110.0},
+            },
+        ]
+        summary, tweet = main.aggregate_weekly_health(
+            week_reps, rolling_reps, "2026-W51", datetime.date(2026, 12, 14), datetime.date(2026, 12, 18)
+        )
+        self.assertEqual(summary["status"], "HEALTHY")
+        self.assertLessEqual(main._x_weighted_length(tweet), 270)
+        self.assertIn("🩺週次BOT健全性 (12/14〜12/18)", tweet)
+        self.assertIn("📈エッジ(直近3日):", tweet)
+        self.assertIn("🎯選定: 平均12.0銘柄(最小12) / 発火33%", tweet)
+        self.assertIn("エッジ・選定・執行とも健全✅", tweet)
+        self.assertIn("#シストレ #自動売買", tweet)
+
+    def test_aggregate_weekly_health_warnings(self):
+        import datetime
+        syms_low = [{"name": f"S{i}", "trades": 0} for i in range(5)]
+        week_reps = [
+            {
+                "date": "2026-12-17",
+                "total": {"trades": 16, "wins": 4, "losses": 12, "draws": 0, "total_pnl": -5000.0},
+                "symbols": syms_low,
+                "execution": {"fills": 16, "completed_trades": 16, "edge_bps": -12.0, "slippage_median_bps": 8.5, "latency_median_ms": 450.0},
+            },
+        ]
+        summary, tweet = main.aggregate_weekly_health(
+            week_reps, week_reps, "2026-W51", datetime.date(2026, 12, 14), datetime.date(2026, 12, 18)
+        )
+        self.assertEqual(summary["status"], "WARNING")
+        self.assertIn("エッジ低下", tweet)
+        self.assertIn("銘柄不足(5)", tweet)
+        self.assertIn("スリップ悪化", tweet)
+        self.assertIn("遅延悪化", tweet)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,7 @@
+import datetime
+import json
 import os
+import statistics
 import tweepy
 import functions_framework
 from google.events.cloud import firestore as firestoredata
@@ -189,7 +192,13 @@ def post_to_x(cloudevent):
 
     # Xへの投稿テキストの生成
     try:
-        tweet_text = generate_tweet(report_data)
+        if report_data.get("report_type") == "weekly":
+            tweet_text = generate_weekly_tweet(report_data)
+            if not tweet_text:
+                print("Weekly report has empty tweet_text. Skipping tweet.")
+                return "Empty weekly tweet skipped", 200
+        else:
+            tweet_text = generate_tweet(report_data)
         # Cloud Loggingで改行ごとに分割されないよう、改行をエスケープして1行で出力します
         # (Python 3.11以下のf-string制約を避けるため、外側で置換を行ってから出力します)
         compact_tweet = tweet_text.replace(chr(10), '\\n')
@@ -317,5 +326,273 @@ def generate_tweet(daily_report):
             tweet = _truncate_to_x_limit(tweet_no_hash, 270)
 
     return tweet
+
+
+def generate_weekly_tweet(weekly_report):
+    """週次健全性レポートの tweet_text を検証し、280ウェイト制限内に収めて返す。"""
+    raw = weekly_report.get("tweet_text")
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if _x_weighted_length(text) > 275:
+        text = _truncate_to_x_limit(text, 275)
+    return text
+
+
+_JST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def resolve_target_week(ref_date):
+    """基準日 (date) から対象週の (week_id, week_start_date, week_end_date) を返す。
+    月〜金ならその週の月〜金、土・日なら直前の月〜金を対象とする。
+    """
+    weekday = ref_date.weekday()  # Mon=0 .. Sun=6
+    if weekday >= 5:
+        monday = ref_date - datetime.timedelta(days=weekday)
+    else:
+        monday = ref_date - datetime.timedelta(days=weekday)
+    friday = monday + datetime.timedelta(days=4)
+    iso_year, iso_week, _ = monday.isocalendar()
+    week_id = f"{iso_year}-W{iso_week:02d}"
+    return week_id, monday, friday
+
+
+def aggregate_weekly_health(week_reports, rolling_reports, week_id, week_start, week_end):
+    """Firestore の日次レポート辞書リストから
+    「戦略エッジ健全性」「銘柄選定健全性」「執行品質」を診断し、週次ツイート文を生成する。
+    """
+    def _calc_window(reps):
+        trades = wins = losses = draws = 0
+        total_pnl = 0.0
+        slip_meds = []
+        lat_meds = []
+        edge_wsum = 0.0
+        edge_wtot = 0
+        sym_counts = []
+        active_sym_total = 0
+        fired_sym_total = 0
+        for rep in reps:
+            total = rep.get("total") or {}
+            total_pnl += _to_float(total.get("total_pnl", 0.0))
+            trades += _to_int(total.get("trades", 0))
+            wins += _to_int(total.get("wins", 0))
+            losses += _to_int(total.get("losses", 0))
+            draws += _to_int(total.get("draws", 0))
+
+            syms = rep.get("symbols")
+            if isinstance(syms, list) and len(syms) > 0:
+                sym_counts.append(len(syms))
+                active_sym_total += len(syms)
+                fired_sym_total += sum(
+                    1 for s in syms if isinstance(s, dict) and _to_int(s.get("trades", 0)) > 0
+                )
+
+            ex = rep.get("execution")
+            if isinstance(ex, dict) and (_to_int(ex.get("fills", 0)) > 0 or _to_int(ex.get("completed_trades", 0)) > 0):
+                slip_meds.append(_to_float(ex.get("slippage_median_bps", 0.0)))
+                lat_meds.append(_to_float(ex.get("latency_median_ms", 0.0)))
+                ct = _to_int(ex.get("completed_trades", 0))
+                if ct > 0:
+                    edge_wsum += _to_float(ex.get("edge_bps", 0.0)) * ct
+                    edge_wtot += ct
+
+        wr = (wins / trades * 100.0) if trades > 0 else 0.0
+        avg_pnl = (total_pnl / trades) if trades > 0 else 0.0
+        med_slip = statistics.median(slip_meds) if slip_meds else None
+        med_lat = statistics.median(lat_meds) if lat_meds else None
+        edge_bps = (edge_wsum / edge_wtot) if edge_wtot > 0 else None
+        avg_syms = (sum(sym_counts) / len(sym_counts)) if sym_counts else None
+        min_syms = min(sym_counts) if sym_counts else None
+        fire_rate = (fired_sym_total / active_sym_total * 100.0) if active_sym_total > 0 else None
+        return {
+            "days": len(reps),
+            "trades": trades,
+            "wins": wins,
+            "losses": losses,
+            "draws": draws,
+            "win_rate": wr,
+            "total_pnl": total_pnl,
+            "avg_pnl": avg_pnl,
+            "edge_bps": edge_bps,
+            "edge_samples": edge_wtot,
+            "median_slippage_bps": med_slip,
+            "median_latency_ms": med_lat,
+            "avg_symbols": avg_syms,
+            "min_symbols": min_syms,
+            "fire_rate_pct": fire_rate,
+        }
+
+    wk = _calc_window(week_reports)
+    rl = _calc_window(rolling_reports)
+
+    warnings = []
+    # 1. 戦略エッジ劣化チェック（直近ローリングで十分なサンプルがあるのに負の期待値）
+    if rl["edge_samples"] >= 15 and rl["edge_bps"] is not None and rl["edge_bps"] < 0:
+        warnings.append("エッジ低下")
+    elif rl["trades"] >= 20 and rl["total_pnl"] < 0:
+        warnings.append("長期期待値負")
+    # 2. 銘柄選定の厚み・発火率チェック
+    if wk["min_symbols"] is not None and wk["min_symbols"] < 8:
+        warnings.append(f"銘柄不足({wk['min_symbols']})")
+    if wk["fire_rate_pct"] is not None and wk["fire_rate_pct"] < 15.0 and wk["days"] >= 3:
+        warnings.append(f"発火低迷({wk['fire_rate_pct']:.0f}%)")
+    # 3. 執行品質チェック
+    if wk["median_slippage_bps"] is not None and wk["median_slippage_bps"] > 5.0:
+        warnings.append("スリップ悪化")
+    if wk["median_latency_ms"] is not None and wk["median_latency_ms"] > 400.0:
+        warnings.append("遅延悪化")
+
+    if warnings:
+        status = "WARNING"
+        verdict = "⚠️" + " / ".join(warnings)
+    else:
+        status = "HEALTHY"
+        verdict = "エッジ・選定・執行とも健全✅"
+
+    period_short = f"{week_start.month}/{week_start.day}〜{week_end.month}/{week_end.day}"
+
+    lines = [f"🩺週次BOT健全性 ({period_short})"]
+
+    # 戦略エッジ（長期ローリング vs 今週）
+    rl_edge_str = f"{_format_signed(rl['edge_bps'], 1)}bps" if rl["edge_bps"] is not None else f"{rl['avg_pnl']:+,.0f}円/戦"
+    lines.append(f"📈エッジ(直近{rl['days']}日): {rl_edge_str} / 勝率{rl['win_rate']:.1f}% ({rl['trades']}戦)")
+    if wk["edge_bps"] is not None:
+        lines.append(f"└ 今週: {_format_signed(wk['edge_bps'], 1)}bps / 勝率{wk['win_rate']:.1f}% ({wk['trades']}戦)")
+    else:
+        lines.append(f"└ 今週: {wk['avg_pnl']:+,.0f}円/戦 / 勝率{wk['win_rate']:.1f}% ({wk['trades']}戦)")
+
+    # 銘柄選定
+    if wk["avg_symbols"] is not None:
+        fire_str = f" / 発火{wk['fire_rate_pct']:.0f}%" if wk["fire_rate_pct"] is not None else ""
+        lines.append(f"🎯選定: 平均{wk['avg_symbols']:.1f}銘柄(最小{wk['min_symbols']}){fire_str}")
+
+    # 執行品質
+    if wk["median_slippage_bps"] is not None and wk["median_latency_ms"] is not None:
+        lines.append(f"⚡執行: スリップ{_format_signed(wk['median_slippage_bps'], 2)}bps / 遅延{wk['median_latency_ms']:.0f}ms")
+
+    lines.append(f"判定: {verdict}")
+    lines.append("")
+    lines.append("#シストレ #自動売買")
+
+    tweet = "\n".join(lines)
+    if _x_weighted_length(tweet) > 270:
+        tweet_no_hash = tweet.split("#")[0].strip()
+        if _x_weighted_length(tweet_no_hash) <= 270:
+            tweet = tweet_no_hash
+        else:
+            tweet = _truncate_to_x_limit(tweet_no_hash, 270)
+
+    summary = {
+        "week_id": week_id,
+        "period": f"{week_start.isoformat()}..{week_end.isoformat()}",
+        "week": wk,
+        "rolling": rl,
+        "status": status,
+        "verdict": verdict,
+    }
+    return summary, tweet
+
+
+@functions_framework.http
+def weekly_health_report(request):
+    """Cloud Scheduler から毎週土曜 09:00 JST に呼ばれる HTTP Cloud Function。
+    Firestore の daily_reports（直近20営業日＋今週）を集計して、
+    戦略エッジ・銘柄選定・執行品質の健全性ツイートを X に投稿し、
+    重複防止のため weekly_reports/{week_id} に記録する。
+    """
+    from google.cloud import firestore as gcfirestore
+
+    args = request.args if request and hasattr(request, "args") else {}
+    dry_run = str(args.get("dry_run", "")).lower() in ("1", "true", "yes")
+    date_param = args.get("date")
+    if date_param:
+        try:
+            ref_date = datetime.date.fromisoformat(date_param)
+        except ValueError:
+            return (json.dumps({"error": f"invalid date: {date_param}"}), 400, {"Content-Type": "application/json"})
+    else:
+        ref_date = datetime.datetime.now(_JST).date()
+
+    week_id, week_start, week_end = resolve_target_week(ref_date)
+    # 直近20営業日分を確実にカバーするため45日前から取得
+    query_start = week_end - datetime.timedelta(days=45)
+
+    db = gcfirestore.Client()
+
+    # 重複投稿チェック（dry_run 以外）
+    weekly_doc_ref = db.collection("weekly_reports").document(week_id)
+    if not dry_run and weekly_doc_ref.get().exists:
+        msg = {"status": "skipped", "reason": "already_posted", "week_id": week_id}
+        print(f"Weekly report already posted: {week_id}")
+        return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+
+    docs = (
+        db.collection("daily_reports")
+        .where("date", ">=", query_start.isoformat())
+        .where("date", "<=", week_end.isoformat())
+        .stream()
+    )
+
+    all_reports = []
+    for doc in docs:
+        data = doc.to_dict() or {}
+        d_str = data.get("date") or doc.id
+        data["date"] = d_str
+        all_reports.append(data)
+
+    all_reports.sort(key=lambda r: r.get("date", ""))
+    rolling_reports = all_reports[-20:]
+    week_reports = [
+        r for r in all_reports
+        if week_start.isoformat() <= r.get("date", "") <= week_end.isoformat()
+    ]
+
+    if not week_reports:
+        msg = {
+            "status": "skipped",
+            "reason": "no_trading_days",
+            "week_id": week_id,
+            "period": f"{week_start.isoformat()}..{week_end.isoformat()}",
+        }
+        print(f"No daily reports found for {week_id}. Skipping tweet.")
+        return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+
+    summary, tweet_text = aggregate_weekly_health(
+        week_reports, rolling_reports, week_id, week_start, week_end
+    )
+
+    result = {
+        "dry_run": dry_run,
+        "week_id": week_id,
+        "weighted_length": _x_weighted_length(tweet_text),
+        "tweet_text": tweet_text,
+        "summary": summary,
+    }
+
+    if dry_run:
+        print(f"[DRY-RUN] Weekly tweet ({week_id}): {tweet_text.replace(chr(10), ' | ')}")
+        return (json.dumps(result, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+
+    try:
+        client = get_x_client()
+        response = client.create_tweet(text=tweet_text)
+        tweet_id = response.data["id"]
+        print(f"Successfully tweeted weekly report ({week_id})! Tweet ID: {tweet_id}")
+    except Exception as e:
+        print(f"Error during weekly tweeting: {e}")
+        return (json.dumps({"error": str(e)}), 500, {"Content-Type": "application/json"})
+
+    weekly_doc_ref.set({
+        "week_id": week_id,
+        "report_type": "weekly",
+        "tweet_id": str(tweet_id),
+        "tweet_text": tweet_text,
+        "summary": summary,
+        "created_at": datetime.datetime.now(_JST).isoformat(),
+    })
+    result["tweet_id"] = str(tweet_id)
+    return (json.dumps(result, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
 
