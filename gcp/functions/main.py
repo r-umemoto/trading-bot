@@ -189,7 +189,13 @@ def post_to_x(cloudevent):
 
     # Xへの投稿テキストの生成
     try:
-        tweet_text = generate_tweet(report_data)
+        if report_data.get("report_type") == "weekly":
+            tweet_text = generate_weekly_tweet(report_data)
+            if not tweet_text:
+                print("Weekly report has empty tweet_text. Skipping tweet.")
+                return "Empty weekly tweet skipped", 200
+        else:
+            tweet_text = generate_tweet(report_data)
         # Cloud Loggingで改行ごとに分割されないよう、改行をエスケープして1行で出力します
         # (Python 3.11以下のf-string制約を避けるため、外側で置換を行ってから出力します)
         compact_tweet = tweet_text.replace(chr(10), '\\n')
@@ -317,5 +323,18 @@ def generate_tweet(daily_report):
             tweet = _truncate_to_x_limit(tweet_no_hash, 270)
 
     return tweet
+
+
+def generate_weekly_tweet(weekly_report):
+    """週次健全性レポートの tweet_text を検証し、280ウェイト制限内に収めて返す。"""
+    raw = weekly_report.get("tweet_text")
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if _x_weighted_length(text) > 275:
+        text = _truncate_to_x_limit(text, 275)
+    return text
 
 

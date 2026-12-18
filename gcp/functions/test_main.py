@@ -122,6 +122,30 @@ class TestGenerateTweet(unittest.TestCase):
         self.assertNotIn("stage_action_long", tweet)
         self.assertNotIn("📈エッジ", tweet)
 
+    def test_weekly_report_tweet(self):
+        report = {
+            "report_type": "weekly",
+            "week_id": "2026-W51",
+            "tweet_text": "📊週次健全性チェック (12/14〜12/18)\n週間損益: +12,350円\n執行品質: スリップ 0.0bps / 遅延 120ms\n異常なし✅\n\n#シストレ #自動売買",
+        }
+        tweet = main.generate_weekly_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 275)
+        self.assertIn("週次健全性チェック", tweet)
+        self.assertIn("#シストレ #自動売買", tweet)
+
+    def test_weekly_report_truncates_over_limit(self):
+        report = {
+            "report_type": "weekly",
+            "week_id": "2026-W51",
+            "tweet_text": "あ" * 200,
+        }
+        tweet = main.generate_weekly_tweet(report)
+        self.assertLessEqual(main._x_weighted_length(tweet), 275)
+        self.assertTrue(tweet.endswith("..."))
+
+    def test_weekly_report_empty_returns_empty(self):
+        self.assertEqual(main.generate_weekly_tweet({"report_type": "weekly", "tweet_text": "   "}), "")
+
 
 if __name__ == "__main__":
     unittest.main()

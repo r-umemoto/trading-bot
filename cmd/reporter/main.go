@@ -19,13 +19,14 @@ import (
 
 func main() {
 	var (
-		dateStr   = flag.String("date", "", "アップロード対象の日付 (形式: YYYY-MM-DD, 省略時は本日JST)")
-		filePath  = flag.String("file", "", "アップロードする単一のレポートJSONファイルパス (指定時は-dateより優先)")
-		dirPath   = flag.String("dir", "./data/reports", "レポートJSONファイルが格納されているディレクトリ")
-		logsDir   = flag.String("logs-dir", "", "テレメトリログが格納されているディレクトリ (省略時は ./logs/YYYYMMDD 等を自動探索)")
-		projectID = flag.String("project", "", "GCPプロジェクトID (省略時はGCP_PROJECT_ID環境変数またはデフォルト値)")
-		dryRun    = flag.Bool("dry-run", false, "Firestoreへの送信を行わず、読み込んだ内容の確認のみ実行")
-		verbose   = flag.Bool("verbose", false, "詳細ログを出力")
+		dateStr    = flag.String("date", "", "アップロード対象の日付 (形式: YYYY-MM-DD, 省略時は本日JST)")
+		filePath   = flag.String("file", "", "アップロードする単一のレポートJSONファイルパス (指定時は-dateより優先)")
+		weeklyFile = flag.String("weekly-file", "", "週次健全性レポートJSONファイルパス (指定時は weekly_reports/{week_id} に新規作成)")
+		dirPath    = flag.String("dir", "./data/reports", "レポートJSONファイルが格納されているディレクトリ")
+		logsDir    = flag.String("logs-dir", "", "テレメトリログが格納されているディレクトリ (省略時は ./logs/YYYYMMDD 等を自動探索)")
+		projectID  = flag.String("project", "", "GCPプロジェクトID (省略時はGCP_PROJECT_ID環境変数またはデフォルト値)")
+		dryRun     = flag.Bool("dry-run", false, "Firestoreへの送信を行わず、読み込んだ内容の確認のみ実行")
+		verbose    = flag.Bool("verbose", false, "詳細ログを出力")
 	)
 	flag.Parse()
 
@@ -36,6 +37,11 @@ func main() {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	slog.SetDefault(logger)
+
+	if *weeklyFile != "" {
+		runWeeklyReport(*weeklyFile, *projectID, *dryRun)
+		return
+	}
 
 	// 対象日付の決定 (未指定ならJSTの本日)
 	targetDate := *dateStr
@@ -130,6 +136,107 @@ func main() {
 	slog.Info("✅ Firestoreへの日次レポートアップロードが正常に完了しました！",
 		slog.String("collection", "daily_reports"),
 		slog.String("doc", dailyReport.Date),
+	)
+}
+
+// WeeklyReport は週次健全性チェックレポートのFirestore保存スキーマです。
+type WeeklyReport struct {
+	WeekID     string                 `json:"week_id" firestore:"week_id"`
+	ReportType string                 `json:"report_type" firestore:"report_type"`
+	Period     string                 `json:"period,omitempty" firestore:"period,omitempty"`
+	TweetText  string                 `json:"tweet_text" firestore:"tweet_text"`
+	Summary    map[string]interface{} `json:"summary,omitempty" firestore:"summary,omitempty"`
+	CreatedAt  string                 `json:"created_at,omitempty" firestore:"created_at,omitempty"`
+}
+
+func xWeightedLength(s string) int {
+	w := 0
+	for _, r := range s {
+		if r < 128 {
+			w++
+		} else {
+			w += 2
+		}
+	}
+	return w
+}
+
+func loadAndValidateWeeklyReport(path string) (*WeeklyReport, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read weekly report %s: %w", path, err)
+	}
+	var wr WeeklyReport
+	if err := json.Unmarshal(raw, &wr); err != nil {
+		return nil, fmt.Errorf("failed to parse weekly report JSON: %w", err)
+	}
+	wr.WeekID = strings.TrimSpace(wr.WeekID)
+	wr.TweetText = strings.TrimSpace(wr.TweetText)
+	if wr.WeekID == "" {
+		return nil, fmt.Errorf("weekly report week_id is required")
+	}
+	if wr.TweetText == "" {
+		return nil, fmt.Errorf("weekly report tweet_text is required")
+	}
+	if w := xWeightedLength(wr.TweetText); w > 280 {
+		return nil, fmt.Errorf("weekly report tweet_text exceeds X 280 weight limit (got %d)", w)
+	}
+	wr.ReportType = "weekly"
+	if wr.CreatedAt == "" {
+		jst, err := time.LoadLocation("Asia/Tokyo")
+		if err == nil {
+			wr.CreatedAt = time.Now().In(jst).Format(time.RFC3339)
+		} else {
+			wr.CreatedAt = time.Now().Format(time.RFC3339)
+		}
+	}
+	return &wr, nil
+}
+
+func runWeeklyReport(path, customProject string, dryRun bool) {
+	wr, err := loadAndValidateWeeklyReport(path)
+	if err != nil {
+		slog.Error("❌ 週次レポートの読み込み/検証に失敗しました", slog.String("file", path), slog.Any("error", err))
+		os.Exit(1)
+	}
+
+	fmt.Println("========================================")
+	fmt.Printf("  Weekly Health Report: %s (%s)\n", wr.WeekID, wr.Period)
+	fmt.Printf("  X Weighted Length   : %d / 280\n", xWeightedLength(wr.TweetText))
+	fmt.Println("----------------------------------------")
+	fmt.Println(wr.TweetText)
+	fmt.Println("========================================")
+
+	if dryRun {
+		slog.Info("⚠️ [DRY-RUN] Firestoreへの週次レポートアップロードはスキップされました")
+		return
+	}
+
+	creds, pid := resolveCredentialsAndProject(customProject)
+	if creds == "" {
+		slog.Warn("⚠️ GOOGLE_APPLICATION_CREDENTIALS が設定されていません。Application Default Credentials (ADC) を試行します")
+	}
+	ctx := context.Background()
+	client, err := firestore.NewClient(ctx, pid)
+	if err != nil {
+		slog.Error("❌ Firestoreクライアントの作成に失敗しました", slog.Any("error", err))
+		os.Exit(1)
+	}
+	defer client.Close()
+
+	// Create を使うことで同一 week_id への重複書き込み・再ツイートを防止する
+	docRef := client.Collection("weekly_reports").Doc(wr.WeekID)
+	if _, err := docRef.Create(ctx, wr); err != nil {
+		slog.Error("❌ Firestoreへの週次レポート作成に失敗しました（重複投稿防止のため既存ドキュメントは上書きしません）",
+			slog.String("week_id", wr.WeekID),
+			slog.Any("error", err),
+		)
+		os.Exit(1)
+	}
+
+	slog.Info("✅ Firestoreへの週次レポート作成が完了しました！（Eventarc経由でXへ自動投稿されます）",
+		slog.String("collection", "weekly_reports"),
+		slog.String("doc", wr.WeekID),
 	)
 }
 
