@@ -443,6 +443,7 @@ func TestOrderDispatcher_ImmediateDispatchAndRateLimitPacing(t *testing.T) {
 func TestOrderDispatcher_StartIsIdempotent(t *testing.T) {
 	sender := &MockSender{}
 	dispatcher := NewOrderDispatcher(sender)
+	dispatcher.minInterval = 80 * time.Millisecond
 
 	if dispatcher.IsStarted() {
 		t.Fatal("expected dispatcher not to be started before Start()")
@@ -451,29 +452,77 @@ func TestOrderDispatcher_StartIsIdempotent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	dispatcher.Start(ctx)
-	dispatcher.Start(ctx)
+	// 並行に複数回 Start を呼んでもワーカーは 1 つだけ起動すること
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dispatcher.Start(ctx)
+		}()
+	}
+	wg.Wait()
 
 	if !dispatcher.IsStarted() {
 		t.Fatal("expected dispatcher to report started after Start()")
 	}
 
-	ord := order.NewOrder("loc-idempotent-1", "7203", order.ACTION_BUY, 2500, 100)
-	ch := dispatcher.Submit("entry_idempotent_1", ord.Symbol, ord, "", 10)
-	select {
-	case res := <-ch:
-		if res.Error != nil {
-			t.Fatalf("unexpected error: %v", res.Error)
+	// 2件を同時に投入し、二重ワーカー起動でレート制限が破られていないことを検証
+	start := time.Now()
+	ord1 := order.NewOrder("loc-idempotent-1", "7203", order.ACTION_BUY, 2500, 100)
+	ord2 := order.NewOrder("loc-idempotent-2", "7203", order.ACTION_BUY, 2500, 100)
+	ch1 := dispatcher.Submit("entry_idempotent_1", ord1.Symbol, ord1, "", 10)
+	ch2 := dispatcher.Submit("entry_idempotent_2", ord2.Symbol, ord2, "", 10)
+
+	for i, ch := range []<-chan order.OrderResult{ch1, ch2} {
+		select {
+		case res := <-ch:
+			if res.Error != nil {
+				t.Fatalf("order %d failed: %v", i+1, res.Error)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatalf("timeout waiting for order %d", i+1)
 		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("timeout waiting for dispatch")
+	}
+	elapsed := time.Since(start)
+	if elapsed < 60*time.Millisecond {
+		t.Fatalf("expected single worker pacing (>=60ms for 2 orders), took %v (possible duplicate workers)", elapsed)
 	}
 
 	sender.mu.Lock()
 	sentCount := len(sender.SentOrders)
 	sender.mu.Unlock()
-	if sentCount != 1 {
-		t.Fatalf("expected exactly 1 sent order, got %d", sentCount)
+	if sentCount != 2 {
+		t.Fatalf("expected exactly 2 sent orders, got %d", sentCount)
+	}
+}
+
+func TestOrderDispatcher_SubmitAfterStopReturnsError(t *testing.T) {
+	sender := &MockSender{}
+	dispatcher := NewOrderDispatcher(sender)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dispatcher.Start(ctx)
+	cancel()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for !dispatcher.IsStopped() {
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for dispatcher to stop")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 停止後の Submit はブロックせず即座に ErrDispatcherStopped を返すこと
+	ord := order.NewOrder("loc-after-stop", "7203", order.ACTION_BUY, 2500, 100)
+	ch := dispatcher.Submit("entry_after_stop", ord.Symbol, ord, "", 10)
+	select {
+	case res := <-ch:
+		if !errors.Is(res.Error, ErrDispatcherStopped) {
+			t.Fatalf("expected ErrDispatcherStopped, got %v", res.Error)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Submit after stop blocked unexpectedly")
 	}
 }
 

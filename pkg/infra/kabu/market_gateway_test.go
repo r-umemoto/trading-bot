@@ -1057,12 +1057,28 @@ func TestMarketGateway_SendAndCancelBeforeListen_DoesNotDeadlock(t *testing.T) {
 		t.Errorf("expected sent order ID 'test-order-id', got %q", sent.ID)
 	}
 
-	// 3. その後 Listen(ctx) を呼び出してキャンセルした場合も安全に終了できること
+	// 3. その後 Listen(ctx) を呼び出してキャンセルした場合、Close() を呼ぶ前に AfterFunc 連動で dispatcher が停止すること
 	listenCtx, listenCancel := context.WithCancel(context.Background())
 	if _, err := gateway.Listen(listenCtx); err != nil {
 		t.Fatalf("Listen() after startup cleanup failed: %v", err)
 	}
 	listenCancel()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for !gateway.dispatcher.IsStopped() {
+		if time.Now().After(deadline) {
+			t.Fatal("expected dispatcher to stop via Listen(ctx) AfterFunc before Close()")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 4. 停止後の SendOrder はデッドロックせず ErrDispatcherStopped を返すこと
+	postStopCtx, postStopCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer postStopCancel()
+	if _, err := gateway.SendOrder(postStopCtx, order.SendOrderInput{Order: exitOrd}); !errors.Is(err, ErrDispatcherStopped) {
+		t.Fatalf("expected ErrDispatcherStopped after stop, got %v", err)
+	}
+
 	gateway.Close()
 }
 
