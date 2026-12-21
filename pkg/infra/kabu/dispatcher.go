@@ -2,12 +2,16 @@ package kabu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/r-umemoto/trading-bot/pkg/domain/order"
 )
+
+// ErrDispatcherStopped は停止済みの OrderDispatcher に対してジョブが投入または保留されていた場合に返されるエラーです。
+var ErrDispatcherStopped = errors.New("order dispatcher is stopped")
 
 type OrderJob struct {
 	Key         string // deduplication key (JobID)
@@ -36,6 +40,8 @@ type OrderDispatcher struct {
 	completedKeys map[string]time.Time
 	notifyCh      chan struct{}
 	minInterval   time.Duration
+	started       bool
+	stopped       bool
 	jobMu         sync.Mutex
 }
 
@@ -50,8 +56,48 @@ func NewOrderDispatcher(sender Sender) *OrderDispatcher {
 	}
 }
 
+// Start はディスパッチワーカーを起動します（冪等：2回目以降の呼び出しは無視されます）。
 func (d *OrderDispatcher) Start(ctx context.Context) {
+	d.jobMu.Lock()
+	if d.started {
+		d.jobMu.Unlock()
+		return
+	}
+	d.started = true
+	d.jobMu.Unlock()
 	go d.dispatchWorker(ctx)
+}
+
+// IsStarted はディスパッチワーカーが一度でも起動されたかどうかを返します（停止後も true を返します）。
+func (d *OrderDispatcher) IsStarted() bool {
+	d.jobMu.Lock()
+	defer d.jobMu.Unlock()
+	return d.started
+}
+
+// IsStopped はディスパッチワーカーが終了済みかどうかを返します。
+func (d *OrderDispatcher) IsStopped() bool {
+	d.jobMu.Lock()
+	defer d.jobMu.Unlock()
+	return d.stopped
+}
+
+func (d *OrderDispatcher) markStoppedAndDrain() {
+	d.jobMu.Lock()
+	d.stopped = true
+	pending := d.pendingJobs
+	d.pendingJobs = nil
+	d.jobMu.Unlock()
+
+	for _, job := range pending {
+		job.ResultChan <- order.OrderResult{
+			Symbol:  job.Symbol,
+			OrderID: job.OrderID,
+			Order:   job.OrderPtr,
+			Error:   ErrDispatcherStopped,
+		}
+		close(job.ResultChan)
+	}
 }
 
 func (d *OrderDispatcher) Submit(jobID string, symbol string, ord *order.Order, cancelID string, priority int) <-chan order.OrderResult {
@@ -59,6 +105,17 @@ func (d *OrderDispatcher) Submit(jobID string, symbol string, ord *order.Order, 
 
 	d.jobMu.Lock()
 	defer d.jobMu.Unlock()
+
+	if d.stopped {
+		resCh <- order.OrderResult{
+			Symbol:  symbol,
+			OrderID: cancelID,
+			Order:   ord,
+			Error:   ErrDispatcherStopped,
+		}
+		close(resCh)
+		return resCh
+	}
 
 	now := time.Now()
 
@@ -148,6 +205,8 @@ func (d *OrderDispatcher) hasPendingJobs() bool {
 }
 
 func (d *OrderDispatcher) dispatchWorker(ctx context.Context) {
+	defer d.markStoppedAndDrain()
+
 	minInterval := d.minInterval
 	if minInterval <= 0 {
 		minInterval = defaultDispatchMinInterval

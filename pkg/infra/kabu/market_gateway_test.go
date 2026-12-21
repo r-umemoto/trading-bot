@@ -1011,3 +1011,74 @@ func TestMarketGateway_SetDataDir_CreatesCSVInConfiguredDir(t *testing.T) {
 	}
 }
 
+// TestMarketGateway_SendAndCancelBeforeListen_DoesNotDeadlock は、
+// 起動時クリーンアップ (CleanupOnStartup) のように Listen() 呼び出し前に CancelOrder / SendOrder が
+// 呼ばれた場合でも OrderDispatcher 未起動によるデッドロックが起きないことを検証します (Issue #155)。
+func TestMarketGateway_SendAndCancelBeforeListen_DoesNotDeadlock(t *testing.T) {
+	tempDir := t.TempDir()
+	mockClient := &MockKabuClient{}
+	gateway := NewMarketGateway(nil, api.NewWSClient("ws://127.0.0.1:1/unused"))
+	gateway.client = mockClient
+	gateway.SetDataDir(tempDir)
+	defer gateway.Close()
+
+	// 1. Listen() 前の CancelOrder がブロックせず完了すること
+	cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelTimeout()
+	if err := gateway.CancelOrder(cancelCtx, "server-stale-order-1"); err != nil {
+		t.Fatalf("CancelOrder before Listen() failed: %v", err)
+	}
+
+	// 2. Listen() 前の SendOrder（残存建玉の強制決済相当）がブロックせず完了すること
+	exitOrd := order.NewOrder(
+		order.GenerateLocalID(),
+		"7203",
+		order.ACTION_SELL,
+		0,
+		100,
+		order.WithType(order.ORDER_TYPE_MARKET),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+		order.WithRequest(&order.OrderRequest{
+			Exchange:        order.EXCHANGE_TOSHO,
+			SecurityType:    order.SECURITY_TYPE_STOCK,
+			MarginTradeType: order.TRADE_TYPE_GENERAL_DAY,
+			AccountType:     order.ACCOUNT_SPECIAL,
+			ClosePositions:  []order.ClosePosition{{HoldID: "E_STALE_1", Qty: 100}},
+		}),
+		order.WithReason("FORCE_EXIT"),
+	)
+	sendCtx, sendTimeout := context.WithTimeout(context.Background(), 2*time.Second)
+	defer sendTimeout()
+	sent, err := gateway.SendOrder(sendCtx, order.SendOrderInput{Order: exitOrd})
+	if err != nil {
+		t.Fatalf("SendOrder before Listen() failed: %v", err)
+	}
+	if sent.ID != "test-order-id" {
+		t.Errorf("expected sent order ID 'test-order-id', got %q", sent.ID)
+	}
+
+	// 3. その後 Listen(ctx) を呼び出してキャンセルした場合、Close() を呼ぶ前に AfterFunc 連動で dispatcher が停止すること
+	listenCtx, listenCancel := context.WithCancel(context.Background())
+	if _, err := gateway.Listen(listenCtx); err != nil {
+		t.Fatalf("Listen() after startup cleanup failed: %v", err)
+	}
+	listenCancel()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for !gateway.dispatcher.IsStopped() {
+		if time.Now().After(deadline) {
+			t.Fatal("expected dispatcher to stop via Listen(ctx) AfterFunc before Close()")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 4. 停止後の SendOrder はデッドロックせず ErrDispatcherStopped を返すこと
+	postStopCtx, postStopCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer postStopCancel()
+	if _, err := gateway.SendOrder(postStopCtx, order.SendOrderInput{Order: exitOrd}); !errors.Is(err, ErrDispatcherStopped) {
+		t.Fatalf("expected ErrDispatcherStopped after stop, got %v", err)
+	}
+
+	gateway.Close()
+}
+

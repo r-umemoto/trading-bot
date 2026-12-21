@@ -37,6 +37,16 @@ func NewEngine(usecase UseCaseHandler, cleanups ...func()) *Engine {
 
 // Run はシステムの起動を行い、時刻監視（強制撤退・システム終了）とメインスレッド待機を開始します
 func (e *Engine) Run(ctx context.Context) error {
+	// ログのフラッシュや Gateway の停止などリソースのクリーンアップは、
+	// Start 失敗による早期リターン時も含め bgCancel() の後に必ず実行する（defer は LIFO 順）。
+	defer func() {
+		for _, cleanup := range e.cleanups {
+			if cleanup != nil {
+				cleanup()
+			}
+		}
+	}()
+
 	// 1. バックグラウンドワーカー（ディスパッチャ、WebSocket、ポーリング等）用のコンテキストを準備します。
 	// これらは OS シグナル（Ctrl+C）受信時も即座に停止せず、シャットダウン処理完了後に安全に停止するようにライフサイクルを分離します。
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -62,15 +72,8 @@ func (e *Engine) Run(ctx context.Context) error {
 	defer shutdownCancel()
 	err := e.usecase.Shutdown(shutdownCtx)
 
-	// 6. シャットダウン完了後にバックグラウンドワーカーを安全に停止します
+	// 6. シャットダウン完了後にバックグラウンドワーカーを安全に停止します（defer で cleanups も続けて実行）
 	bgCancel()
-
-	// 7. ログのフラッシュなどリソースのクリーンアップを実行します
-	for _, cleanup := range e.cleanups {
-		if cleanup != nil {
-			cleanup()
-		}
-	}
 
 	return err
 }

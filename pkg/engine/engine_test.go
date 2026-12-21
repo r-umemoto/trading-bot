@@ -131,6 +131,7 @@ func TestEngineRun_Success(t *testing.T) {
 
 func TestEngineRun_StartError(t *testing.T) {
 	startErr := errors.New("start failed")
+	cleanupCalled := false
 	mockUC := &mockUseCaseHandler{
 		startFunc: func(ctx context.Context) error {
 			return startErr
@@ -141,12 +142,17 @@ func TestEngineRun_StartError(t *testing.T) {
 		},
 	}
 
-	eng := engine.NewEngine(mockUC)
+	eng := engine.NewEngine(mockUC, func() {
+		cleanupCalled = true
+	})
 	ctx := context.Background()
 
 	err := eng.Run(ctx)
 	if !errors.Is(err, startErr) {
 		t.Errorf("expected error %v, got %v", startErr, err)
+	}
+	if !cleanupCalled {
+		t.Error("expected cleanup functions to run even when Start fails")
 	}
 }
 
