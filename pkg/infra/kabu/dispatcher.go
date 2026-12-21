@@ -36,6 +36,7 @@ type OrderDispatcher struct {
 	completedKeys map[string]time.Time
 	notifyCh      chan struct{}
 	minInterval   time.Duration
+	started       bool
 	jobMu         sync.Mutex
 }
 
@@ -50,8 +51,23 @@ func NewOrderDispatcher(sender Sender) *OrderDispatcher {
 	}
 }
 
+// Start はディスパッチワーカーを起動します（冪等：2回目以降の呼び出しは無視されます）。
 func (d *OrderDispatcher) Start(ctx context.Context) {
+	d.jobMu.Lock()
+	if d.started {
+		d.jobMu.Unlock()
+		return
+	}
+	d.started = true
+	d.jobMu.Unlock()
 	go d.dispatchWorker(ctx)
+}
+
+// IsStarted はディスパッチワーカーが起動済みかどうかを返します。
+func (d *OrderDispatcher) IsStarted() bool {
+	d.jobMu.Lock()
+	defer d.jobMu.Unlock()
+	return d.started
 }
 
 func (d *OrderDispatcher) Submit(jobID string, symbol string, ord *order.Order, cancelID string, priority int) <-chan order.OrderResult {

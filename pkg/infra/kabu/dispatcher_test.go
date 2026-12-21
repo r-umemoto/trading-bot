@@ -440,3 +440,40 @@ func TestOrderDispatcher_ImmediateDispatchAndRateLimitPacing(t *testing.T) {
 	}
 }
 
+func TestOrderDispatcher_StartIsIdempotent(t *testing.T) {
+	sender := &MockSender{}
+	dispatcher := NewOrderDispatcher(sender)
+
+	if dispatcher.IsStarted() {
+		t.Fatal("expected dispatcher not to be started before Start()")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dispatcher.Start(ctx)
+	dispatcher.Start(ctx)
+
+	if !dispatcher.IsStarted() {
+		t.Fatal("expected dispatcher to report started after Start()")
+	}
+
+	ord := order.NewOrder("loc-idempotent-1", "7203", order.ACTION_BUY, 2500, 100)
+	ch := dispatcher.Submit("entry_idempotent_1", ord.Symbol, ord, "", 10)
+	select {
+	case res := <-ch:
+		if res.Error != nil {
+			t.Fatalf("unexpected error: %v", res.Error)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for dispatch")
+	}
+
+	sender.mu.Lock()
+	sentCount := len(sender.SentOrders)
+	sender.mu.Unlock()
+	if sentCount != 1 {
+		t.Fatalf("expected exactly 1 sent order, got %d", sentCount)
+	}
+}
+

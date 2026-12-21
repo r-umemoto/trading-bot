@@ -101,6 +101,10 @@ type MarketGateway struct {
 	csvLoggerMu sync.Mutex
 	csvLogger   *storage.CSVLogger
 	dataDir     string
+
+	dispatcherMu        sync.Mutex
+	dispatcherCancel    context.CancelFunc
+	dispatcherAfterStop func() bool
 }
 
 const maxIFDRetryAttempts = 5
@@ -135,7 +139,7 @@ func (m *MarketGateway) Listen(ctx context.Context) (*market.MarketChannels, err
 	// 1. 各種ワーカーを起動
 	go m.startWebSocketLoop(ctx, csvLogger)
 	go m.startPollingLoop(ctx)
-	m.dispatcher.Start(ctx)
+	m.startDispatcherForListen(ctx)
 
 	// 2. チャネルを整理して返す
 	m.chMu.RLock()
@@ -175,6 +179,7 @@ func (m *MarketGateway) SendOrder(ctx context.Context, input order.SendOrderInpu
 		}
 	}
 
+	m.ensureDispatcherStarted()
 	jobID, priority := buildOrderJobKey(input)
 	resCh := m.dispatcher.Submit(jobID, input.Order.Symbol, input.Order, "", priority)
 	select {
@@ -400,6 +405,7 @@ func (m *MarketGateway) CancelOrder(ctx context.Context, orderID string) error {
 	}
 
 	// 3. なければ、取引所に対して実際にキャンセルを送信する
+	m.ensureDispatcherStarted()
 	jobID := "cancel_" + orderID
 	resCh := m.dispatcher.Submit(jobID, "", nil, orderID, 30)
 	select {
@@ -788,8 +794,61 @@ func (m *MarketGateway) cloneChildOrderForExecution(template *order.Order, exec 
 	return child
 }
 
-// Close は Tick 収録用 CSVLogger の未フラッシュ分を完全に書き出して安全に閉じます（冪等）。
+// ensureDispatcherStarted は Listen() 呼び出し前（例: 起動時 CleanupOnStartup）に
+// SendOrder / CancelOrder が呼ばれた場合でもデッドロックしないよう、未起動の dispatcher を安全に起動します。
+func (m *MarketGateway) ensureDispatcherStarted() {
+	if m.dispatcher == nil || m.dispatcher.IsStarted() {
+		return
+	}
+	m.dispatcherMu.Lock()
+	defer m.dispatcherMu.Unlock()
+	if m.dispatcher.IsStarted() {
+		return
+	}
+	dCtx, cancel := context.WithCancel(context.Background())
+	m.dispatcherCancel = cancel
+	m.dispatcher.Start(dCtx)
+}
+
+// startDispatcherForListen は Listen(ctx) 開始時に dispatcher を起動し、
+// 既に起動済みの場合も ctx キャンセル時に確実に停止するよう連動させます。
+func (m *MarketGateway) startDispatcherForListen(ctx context.Context) {
+	if m.dispatcher == nil {
+		return
+	}
+	m.dispatcherMu.Lock()
+	defer m.dispatcherMu.Unlock()
+	if !m.dispatcher.IsStarted() {
+		dCtx, cancel := context.WithCancel(ctx)
+		m.dispatcherCancel = cancel
+		m.dispatcher.Start(dCtx)
+		return
+	}
+	if m.dispatcherCancel != nil && m.dispatcherAfterStop == nil {
+		m.dispatcherAfterStop = context.AfterFunc(ctx, m.stopDispatcher)
+	}
+}
+
+func (m *MarketGateway) stopDispatcher() {
+	m.dispatcherMu.Lock()
+	cancel := m.dispatcherCancel
+	m.dispatcherCancel = nil
+	stopAfter := m.dispatcherAfterStop
+	m.dispatcherAfterStop = nil
+	m.dispatcherMu.Unlock()
+
+	if stopAfter != nil {
+		stopAfter()
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Close は Tick 収録用 CSVLogger の未フラッシュ分を完全に書き出して安全に閉じ、
+// 内部で起動した OrderDispatcher も確実に停止します（冪等）。
 func (m *MarketGateway) Close() {
+	m.stopDispatcher()
 	m.csvLoggerMu.Lock()
 	logger := m.csvLogger
 	m.csvLogger = nil
