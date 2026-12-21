@@ -225,10 +225,136 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 	var actions []FireAction
 
 	// 🌟 全スナイパーの集約目標 (totalTargetQty) に基づく調停
+	allocateAndFireDominant := func(isLongSide bool, netBudget float64) []FireAction {
+		var acts []FireAction
+		remaining := netBudget
+
+		holdMatches := func(h float64) bool {
+			if isLongSide {
+				return h > 0
+			}
+			return h < 0
+		}
+		targetMatches := func(tp strategy.TargetPosition) bool {
+			if isLongSide {
+				return tp.IsLong()
+			}
+			return tp.IsShort()
+		}
+
+		flatReason := "NET_OFFSET_FLAT_LONG"
+		scaleDownReason := "NET_OFFSET_SCALE_DOWN_LONG"
+		cancelReason := "NET_OFFSET_CANCEL_LONG"
+		sign := 1.0
+		if !isLongSide {
+			flatReason = "NET_OFFSET_FLAT_SHORT"
+			scaleDownReason = "NET_OFFSET_SCALE_DOWN_SHORT"
+			cancelReason = "NET_OFFSET_CANCEL_SHORT"
+			sign = -1.0
+		}
+
+		holdQtys := make([]float64, len(evals))
+		for i, ev := range evals {
+			holdQtys[i] = n.HoldQty(ev.sniper.ID)
+		}
+
+		allocated := make([]float64, len(evals))
+		eligible := make([]bool, len(evals))
+
+		// パス1: 既存保有スナイパーに優先してネット目標枠を割り当てる（不要な往復決済・再エントリーを防止）
+		for i, ev := range evals {
+			if !holdMatches(holdQtys[i]) {
+				continue
+			}
+			eligible[i] = true
+			if targetMatches(ev.target) {
+				want := ev.target.AbsQty()
+				alloc := math.Min(want, remaining)
+				allocated[i] = alloc
+				remaining -= alloc
+			}
+		}
+
+		// パス2: 未保有だが優勢方向へ新規エントリーを希望するスナイパーへ残枠を割り当てる
+		for i, ev := range evals {
+			if eligible[i] || !targetMatches(ev.target) {
+				continue
+			}
+			eligible[i] = true
+			want := ev.target.AbsQty()
+			alloc := math.Min(want, remaining)
+			allocated[i] = alloc
+			remaining -= alloc
+		}
+
+		for i, ev := range evals {
+			if !eligible[i] {
+				continue
+			}
+			hAbs := math.Abs(holdQtys[i])
+			alloc := allocated[i]
+			adjTarget := ev.target
+
+			if holdMatches(holdQtys[i]) {
+				if !targetMatches(ev.target) {
+					// スナイパー自身が手仕舞い(0)を要求している場合はその指定を尊重し、反対方向への反転要求なら一旦フラット化
+					if ev.target.Qty != 0 {
+						adjTarget = strategy.TargetPosition{
+							Qty:       0,
+							Price:     0,
+							OrderType: order.ORDER_TYPE_MARKET,
+							Reason:    flatReason,
+						}
+					}
+				} else {
+					want := ev.target.AbsQty()
+					if alloc < want && hAbs > alloc {
+						// ネット上限キャップにより既存建玉の縮小・全決済が必要な場合は成行返済で確実に解消する
+						reason := scaleDownReason
+						if alloc == 0 {
+							reason = flatReason
+						}
+						adjTarget = strategy.TargetPosition{
+							Qty:       sign * alloc,
+							Price:     0,
+							OrderType: order.ORDER_TYPE_MARKET,
+							Reason:    reason,
+						}
+					} else {
+						adjTarget.Qty = sign * alloc
+					}
+				}
+			} else {
+				if alloc == 0 {
+					adjTarget = strategy.TargetPosition{
+						Qty:       0,
+						Price:     0,
+						OrderType: order.ORDER_TYPE_MARKET,
+						Reason:    cancelReason,
+					}
+				} else {
+					adjTarget.Qty = sign * alloc
+				}
+			}
+
+			acts = append(acts, fireTarget(ev.sniper, ev.obs, adjTarget)...)
+		}
+		return acts
+	}
+
 	switch {
 	case totalTargetQty > 0:
 		// 【ロング優勢】ショート建玉があればまずドテン相殺決済（建玉解消までロング発注は待機）
-		if physicalHoldQty < 0 {
+		hasShortHold := physicalHoldQty < 0
+		if !hasShortHold {
+			for _, ev := range evals {
+				if n.HoldQty(ev.sniper.ID) < 0 {
+					hasShortHold = true
+					break
+				}
+			}
+		}
+		if hasShortHold {
 			var offsetActions []FireAction
 			for _, ev := range evals {
 				if n.HoldQty(ev.sniper.ID) < 0 {
@@ -258,16 +384,21 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 		for _, ev := range evals {
 			actions = append(actions, cancelActiveEntries(ev.sniper.ID, order.ACTION_SELL)...)
 		}
-		// 各ロングスナイパーが「自身の目標数量」を発注・維持
-		for _, ev := range evals {
-			if ev.target.IsLong() || n.HoldQty(ev.sniper.ID) > 0 {
-				actions = append(actions, fireTarget(ev.sniper, ev.obs, ev.target)...)
-			}
-		}
+		// ネット目標数量 (totalTargetQty) を上限として各ロングスナイパーへ配分して発注・維持
+		actions = append(actions, allocateAndFireDominant(true, totalTargetQty)...)
 
 	case totalTargetQty < 0:
 		// 【ショート優勢】ロング建玉があればまずドテン相殺決済（建玉解消までショート発注は待機）
-		if physicalHoldQty > 0 {
+		hasLongHold := physicalHoldQty > 0
+		if !hasLongHold {
+			for _, ev := range evals {
+				if n.HoldQty(ev.sniper.ID) > 0 {
+					hasLongHold = true
+					break
+				}
+			}
+		}
+		if hasLongHold {
 			var offsetActions []FireAction
 			for _, ev := range evals {
 				if n.HoldQty(ev.sniper.ID) > 0 {
@@ -297,12 +428,8 @@ func (n *SniperNest) handleTickAggregated(t tick.Tick) []FireAction {
 		for _, ev := range evals {
 			actions = append(actions, cancelActiveEntries(ev.sniper.ID, order.ACTION_BUY)...)
 		}
-		// 各ショートスナイパーが「自身の目標数量」を発注・維持
-		for _, ev := range evals {
-			if ev.target.IsShort() || n.HoldQty(ev.sniper.ID) < 0 {
-				actions = append(actions, fireTarget(ev.sniper, ev.obs, ev.target)...)
-			}
-		}
+		// ネット目標数量 (|totalTargetQty|) を上限として各ショートスナイパーへ配分して発注・維持
+		actions = append(actions, allocateAndFireDominant(false, math.Abs(totalTargetQty))...)
 
 	default:
 		// 【中立・手仕舞い（Target = 0）】建玉があれば決済、未約定エントリーは全キャンセル
