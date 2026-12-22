@@ -21,6 +21,7 @@ import (
 	"github.com/r-umemoto/trading-bot/pkg/domain/sniper/strategy"
 	"github.com/r-umemoto/trading-bot/pkg/domain/symbol"
 	"github.com/r-umemoto/trading-bot/pkg/domain/tick"
+	"github.com/r-umemoto/trading-bot/pkg/engine"
 	"github.com/r-umemoto/trading-bot/pkg/infra/backtest"
 	"github.com/r-umemoto/trading-bot/pkg/infra/logger"
 	"github.com/r-umemoto/trading-bot/pkg/portfolio"
@@ -128,75 +129,10 @@ func RunBacktest() error {
 		})
 	}
 
-	// 3. 監視リスト (watchList) の自動構築
-	var watchList []symbol.WatchTarget
-
-	for _, op := range opTargets {
-		switch op.Type {
-		case "default":
-			symbolCode, _ := op.Params["symbol"].(string)
-			strategiesRaw, _ := op.Params["strategies"].([]interface{})
-			strategyParams, _ := op.Params["strategy_params"].(map[string]interface{})
-
-			asset, ok := enabledAssets[symbolCode]
-			if !ok {
-				slog.Warn("作戦で使用される銘柄が無効またはマスタ未登録です。作戦をスキップします", slog.String("opID", op.ID), slog.String("symbol", symbolCode))
-				continue
-			}
-
-			detail, err := gateway.GetSymbol(context.Background(), symbolCode, asset.Exchange)
-			if err != nil {
-				return err
-			}
-
-			for _, stratRaw := range strategiesRaw {
-				stratName, _ := stratRaw.(string)
-				var params interface{}
-				if strategyParams != nil {
-					params = strategyParams[stratName]
-				}
-
-				watchList = append(watchList, symbol.WatchTarget{
-					Detail:       detail,
-					StrategyName: stratName,
-					Exchange:     asset.Exchange,
-					Params:       params,
-				})
-			}
-
-		case "pair_trading":
-			symbolA, _ := op.Params["symbol_a"].(string)
-			symbolB, _ := op.Params["symbol_b"].(string)
-
-			assetA, okA := enabledAssets[symbolA]
-			assetB, okB := enabledAssets[symbolB]
-			if !okA || !okB {
-				slog.Warn("ペアトレードに必要な銘柄が無効またはマスタ未登録です。作戦をスキップします", slog.String("opID", op.ID), slog.String("symbolA", symbolA), slog.String("symbolB", symbolB))
-				continue
-			}
-
-			detailA, err := gateway.GetSymbol(context.Background(), symbolA, assetA.Exchange)
-			if err != nil {
-				return err
-			}
-			detailB, err := gateway.GetSymbol(context.Background(), symbolB, assetB.Exchange)
-			if err != nil {
-				return err
-			}
-
-			watchList = append(watchList, symbol.WatchTarget{
-				Detail:       detailA,
-				StrategyName: "pair_trading",
-				Exchange:     assetA.Exchange,
-				Params:       op.Params,
-			})
-			watchList = append(watchList, symbol.WatchTarget{
-				Detail:       detailB,
-				StrategyName: "pair_trading",
-				Exchange:     assetB.Exchange,
-				Params:       op.Params,
-			})
-		}
+	// 3. 監視リスト (watchList) の自動構築（本番 setup と共通のビルダーを利用）
+	watchList, err := engine.BuildWatchListFromOperations(context.Background(), gateway, targets, opTargets)
+	if err != nil {
+		return err
 	}
 
 	// バックテストログディレクトリおよび非同期ライターの準備
@@ -216,9 +152,6 @@ func RunBacktest() error {
 
 	// 4. スナイパーの配備
 	var snipers []*sniper.Sniper
-	snipersBySymbol := make(map[string][]*sniper.Sniper)
-	pairSnipersBySymbol := make(map[string][]*sniper.Sniper)
-
 	for _, sym := range watchList {
 		factory, err := strategy.GetFactory(sym.StrategyName)
 		if err != nil {
@@ -247,71 +180,10 @@ func RunBacktest() error {
 		sniperID := fmt.Sprintf("%s_%s", sym.StrategyName, sym.Detail.Code)
 		s := sniper.NewSniper(sniperID, sym.Detail, st, policy, sym.Exchange, analysisLogger)
 		snipers = append(snipers, s)
-		if s.Strategy.Name() == "InstructionStrategy" {
-			pairSnipersBySymbol[s.Detail.Code] = append(pairSnipersBySymbol[s.Detail.Code], s)
-		} else {
-			snipersBySymbol[s.Detail.Code] = append(snipersBySymbol[s.Detail.Code], s)
-		}
 	}
 
-	// 5. 陣地（Nest）および 作戦（Operation）の構築
-	var operations []sniper.Operation
-
-	// operations.json から明示的に Operation を組み立てる
-	for _, op := range opTargets {
-		switch op.Type {
-		case "default":
-			symbolCode, _ := op.Params["symbol"].(string)
-			symSnipers, ok := snipersBySymbol[symbolCode]
-			if ok && len(symSnipers) > 0 {
-				nest := sniper.NewSniperNest(symbolCode, symSnipers[0].Detail, symSnipers, symSnipers[0].Logger)
-				nest.SetClock(gateway.CurrentTime)
-				operations = append(operations, sniper.NewDefaultOperation(op.ID, nest))
-				delete(snipersBySymbol, symbolCode)
-			}
-
-		case "pair_trading":
-			symbolA, _ := op.Params["symbol_a"].(string)
-			symbolB, _ := op.Params["symbol_b"].(string)
-			threshold, _ := op.Params["threshold"].(float64)
-			qty, _ := op.Params["qty"].(float64)
-
-			listA := pairSnipersBySymbol[symbolA]
-			listB := pairSnipersBySymbol[symbolB]
-
-			if len(listA) > 0 && len(listB) > 0 {
-				sniperA := listA[0]
-				pairSnipersBySymbol[symbolA] = listA[1:]
-				sniperB := listB[0]
-				pairSnipersBySymbol[symbolB] = listB[1:]
-
-				nestA := sniper.NewSniperNest(symbolA, sniperA.Detail, []*sniper.Sniper{sniperA}, sniperA.Logger)
-				nestA.SetClock(gateway.CurrentTime)
-				nestB := sniper.NewSniperNest(symbolB, sniperB.Detail, []*sniper.Sniper{sniperB}, sniperB.Logger)
-				nestB.SetClock(gateway.CurrentTime)
-
-				stratA := sniperA.Strategy.(*sniper.InstructionStrategy)
-				stratB := sniperB.Strategy.(*sniper.InstructionStrategy)
-
-				pairOp := sniper.NewPairTradingOperation(
-					op.ID, nestA, nestB, stratA, stratB, dataPool, threshold, qty, sniperA.Logger,
-				)
-				operations = append(operations, pairOp)
-
-				slog.Info("バックテスト用ペアトレード作戦を構築しました", slog.String("opID", op.ID), slog.String("symbolA", symbolA), slog.String("symbolB", symbolB))
-			} else {
-				slog.Warn("バックテスト用ペアトレードに必要なスナイパーが不足しています", slog.String("symbolA", symbolA), slog.String("symbolB", symbolB))
-			}
-		}
-	}
-
-	for symbol, symSnipers := range snipersBySymbol {
-		nest := sniper.NewSniperNest(symbol, symSnipers[0].Detail, symSnipers, symSnipers[0].Logger)
-		nest.SetClock(gateway.CurrentTime)
-		opID := fmt.Sprintf("FallbackOp_%s", symbol)
-		operations = append(operations, sniper.NewDefaultOperation(opID, nest))
-		slog.Warn("作戦に未登録のスナイパーをフォールバック作戦として自動配備しました", slog.String("symbol", symbol))
-	}
+	// 5. 陣地（Nest）および 作戦（Operation）の構築（本番 setup と共通のビルダーを利用しシミュレーション時計を注入）
+	operations := engine.BuildOperationsFromConfigs(dataPool, snipers, opTargets, gateway.CurrentTime)
 
 	// 5. Feederの準備
 	csvTickChan := make(chan tick.Tick, 1000)

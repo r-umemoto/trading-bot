@@ -34,7 +34,7 @@ func BuildEngine(ctx context.Context, cfg *config.AppConfig, targets []portfolio
 	}
 
 	// 2. 監視リスト (WatchTarget) の自動構築
-	watchList, err := buildWatchListFromOperations(ctx, gateway, targets, opTargets)
+	watchList, err := BuildWatchListFromOperations(ctx, gateway, targets, opTargets)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +50,7 @@ func BuildEngine(ctx context.Context, cfg *config.AppConfig, targets []portfolio
 	}
 
 	// 4. 作戦（Operation）の構築
-	operations := buildOperationsFromConfigs(gateway.DataPool(), snipers, opTargets)
+	operations := BuildOperationsFromConfigs(gateway.DataPool(), snipers, opTargets, nil)
 
 	// 作戦で使用されている銘柄のセットを作成
 	activeOpSymbols := make(map[string]bool)
@@ -107,8 +107,9 @@ func buildReportRepository(ctx context.Context) report.Repository {
 // ▼ ここから下は「下請け工場（プライベート関数）」に押し込む
 // ---------------------------------------------------------
 
-// buildWatchListFromOperations はマスタ登録情報と作戦設定を突合し、監視すべき WatchTarget リストを自動構築します。
-func buildWatchListFromOperations(
+// BuildWatchListFromOperations はマスタ登録情報と作戦設定を突合し、監視すべき WatchTarget リストを自動構築します。
+// 本番Bot（pkg/engine）とバックテストランナー（pkg/runner）の双方から共通利用されます。
+func BuildWatchListFromOperations(
 	ctx context.Context,
 	gateway market.MarketGateway,
 	targets []portfolio.SymbolTarget,
@@ -195,11 +196,13 @@ func buildWatchListFromOperations(
 	return watchList, nil
 }
 
-// buildOperationsFromConfigs はデプロイされたスナイパーを作戦構成に従って適切にグループ化・割り当てし、Operation一覧を構築します。
-func buildOperationsFromConfigs(
+// BuildOperationsFromConfigs はデプロイされたスナイパーを作戦構成に従って適切にグループ化・割り当てし、Operation一覧を構築します。
+// clockFunc が非 nil の場合は、生成したすべての SniperNest にシミュレーション用時計を注入します（バックテスト用）。
+func BuildOperationsFromConfigs(
 	dataPool tick.DataPool,
 	snipers []*sniper.Sniper,
 	opTargets []portfolio.OperationTarget,
+	clockFunc func() time.Time,
 ) []sniper.Operation {
 	var operations []sniper.Operation
 	snipersBySymbol := make(map[string][]*sniper.Sniper)
@@ -213,6 +216,14 @@ func buildOperationsFromConfigs(
 		}
 	}
 
+	newNest := func(symCode string, symSnipers []*sniper.Sniper) *sniper.SniperNest {
+		nest := buildNestHelper(symCode, symSnipers)
+		if clockFunc != nil {
+			nest.SetClock(clockFunc)
+		}
+		return nest
+	}
+
 	// operations.json から明示的に Operation を組み立てる
 	for _, op := range opTargets {
 		switch op.Type {
@@ -220,7 +231,7 @@ func buildOperationsFromConfigs(
 			symbolCode, _ := op.Params["symbol"].(string)
 			symSnipers, ok := snipersBySymbol[symbolCode]
 			if ok && len(symSnipers) > 0 {
-				nest := buildNestHelper(symbolCode, symSnipers)
+				nest := newNest(symbolCode, symSnipers)
 				operations = append(operations, sniper.NewDefaultOperation(op.ID, nest))
 				delete(snipersBySymbol, symbolCode)
 			}
@@ -240,8 +251,8 @@ func buildOperationsFromConfigs(
 				sniperB := listB[0]
 				pairSnipersBySymbol[symbolB] = listB[1:]
 
-				nestA := buildNestHelper(symbolA, []*sniper.Sniper{sniperA})
-				nestB := buildNestHelper(symbolB, []*sniper.Sniper{sniperB})
+				nestA := newNest(symbolA, []*sniper.Sniper{sniperA})
+				nestB := newNest(symbolB, []*sniper.Sniper{sniperB})
 
 				stratA := sniperA.Strategy.(*sniper.InstructionStrategy)
 				stratB := sniperB.Strategy.(*sniper.InstructionStrategy)
@@ -260,13 +271,30 @@ func buildOperationsFromConfigs(
 
 	// 未配備の「はぐれスナイパー」を自動救済するフォールバック配備（セーフティネット）
 	for symbol, symSnipers := range snipersBySymbol {
-		nest := buildNestHelper(symbol, symSnipers)
+		nest := newNest(symbol, symSnipers)
 		opID := fmt.Sprintf("FallbackOp_%s", symbol)
 		operations = append(operations, sniper.NewDefaultOperation(opID, nest))
 		slog.Warn("作戦に未登録のスナイパーをフォールバック作戦として自動配備しました", slog.String("symbol", symbol))
 	}
 
 	return operations
+}
+
+func buildWatchListFromOperations(
+	ctx context.Context,
+	gateway market.MarketGateway,
+	targets []portfolio.SymbolTarget,
+	opTargets []portfolio.OperationTarget,
+) ([]symbol.WatchTarget, error) {
+	return BuildWatchListFromOperations(ctx, gateway, targets, opTargets)
+}
+
+func buildOperationsFromConfigs(
+	dataPool tick.DataPool,
+	snipers []*sniper.Sniper,
+	opTargets []portfolio.OperationTarget,
+) []sniper.Operation {
+	return BuildOperationsFromConfigs(dataPool, snipers, opTargets, nil)
 }
 
 // ---------------------------------------------------------
