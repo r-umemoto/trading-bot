@@ -690,8 +690,7 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 	}
 
 	for _, ord := range ords.Orders {
-		// 完了済みの IFD 子注文メタ情報 (childToParent / childClosePositions) は、
-		// OrderTracker への配信猶予期間（retainTTL）経過後に解放してメモリリークを防ぐ
+		// 完了済みの IFD 子注文メタ情報 (childToParent / childClosePositions) の初回完了時刻を記録
 		if ord.IsCompleted() {
 			_, hasParent := m.childToParent[ord.ID]
 			_, hasClose := m.childClosePositions[ord.ID]
@@ -699,13 +698,8 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 				if m.completedChildSeen == nil {
 					m.completedChildSeen = make(map[string]time.Time)
 				}
-				firstSeen, exists := m.completedChildSeen[ord.ID]
-				if !exists {
+				if _, exists := m.completedChildSeen[ord.ID]; !exists {
 					m.completedChildSeen[ord.ID] = now
-				} else if now.Sub(firstSeen) >= retainTTL {
-					delete(m.childToParent, ord.ID)
-					delete(m.childClosePositions, ord.ID)
-					delete(m.completedChildSeen, ord.ID)
 				}
 			}
 		}
@@ -783,6 +777,15 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 				delete(m.firedExecutions, exec.ID)
 				delete(m.failedExecAttempts, exec.ID)
 			}
+		}
+	}
+
+	// 配信猶予期間（retainTTL）を経過した完了済み子注文は、/orders レスポンスから消えた後でも確実に解放する
+	for childID, firstSeen := range m.completedChildSeen {
+		if now.Sub(firstSeen) >= retainTTL {
+			delete(m.childToParent, childID)
+			delete(m.childClosePositions, childID)
+			delete(m.completedChildSeen, childID)
 		}
 	}
 }

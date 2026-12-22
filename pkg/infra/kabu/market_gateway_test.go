@@ -1124,14 +1124,14 @@ func TestMarketGateway_CheckAndFireIFD_PrunesCompletedTrackingMaps(t *testing.T)
 	}
 	gateway.ifdMu.Unlock()
 
-	// 2回目: TTL 経過後に childToParent / childClosePositions / completedChildSeen が解放されること
+	// 2回目: TTL 経過後に /orders レスポンスから子注文が消えていても childToParent / childClosePositions / completedChildSeen が解放されること
 	time.Sleep(30 * time.Millisecond)
-	gateway.checkAndFireIFD(context.Background(), report)
+	gateway.checkAndFireIFD(context.Background(), order.Orders{})
 
 	gateway.ifdMu.Lock()
 	defer gateway.ifdMu.Unlock()
 	if len(gateway.childToParent) != 0 || len(gateway.childClosePositions) != 0 || len(gateway.completedChildSeen) != 0 {
-		t.Fatalf("expected completed child maps to be pruned, got childToParent=%v childClosePositions=%v seen=%v",
+		t.Fatalf("expected completed child maps to be pruned even when absent from report, got childToParent=%v childClosePositions=%v seen=%v",
 			gateway.childToParent, gateway.childClosePositions, gateway.completedChildSeen)
 	}
 }
