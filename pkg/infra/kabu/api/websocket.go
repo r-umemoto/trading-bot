@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -58,7 +58,7 @@ func (w *WSClient) Listen(ctx context.Context, ch chan<- PushMessage) error {
 	}
 
 	// 1. サーバーへ接続（Context キャンセル・ハンドシェイクタイムアウト対応）
-	fmt.Printf("WebSocket接続開始: %s\n", w.URL)
+	slog.Info("WebSocket接続開始", slog.String("url", w.URL))
 	dialer := websocket.Dialer{
 		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: defaultWSHandshakeTimeout,
@@ -68,7 +68,7 @@ func (w *WSClient) Listen(ctx context.Context, ch chan<- PushMessage) error {
 		return fmt.Errorf("WebSocket接続エラー: %w", err)
 	}
 	defer conn.Close()
-	fmt.Println("WebSocket接続成功！価格の監視をスタートします。")
+	slog.Info("WebSocket接続成功！価格の監視をスタートします")
 
 	// ハーフオープン切断検知用の ReadDeadline と Pong ハンドラを設定
 	if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
@@ -117,7 +117,7 @@ func (w *WSClient) Listen(ctx context.Context, ch chan<- PushMessage) error {
 		// 3. 受け取ったJSONを構造体に変換
 		var pushMsg PushMessage
 		if err := json.Unmarshal(message, &pushMsg); err != nil {
-			log.Printf("JSONパースエラー: %v", err)
+			slog.Warn("WebSocket JSONパースエラー", slog.Any("error", err))
 			continue // エラーが起きても止まらずに次のデータを待つ
 		}
 

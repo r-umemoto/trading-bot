@@ -1,7 +1,7 @@
 package strategy
 
 import (
-	"fmt"
+	"log/slog"
 	"math"
 	"time"
 
@@ -163,7 +163,11 @@ func (p *VolumeConsumptionPolicy) UpdateState(ord *order.Order, t tick.Tick) {
 			}
 			ord.Synthetic.LastVolumeUpdate = t.TradingVolume
 			ord.Synthetic.ConsumedVolume = 0
-			fmt.Printf("📝 [%s] 待ち行列の監視を開始: %s (Queue: %.0f)\n", ord.Symbol, ord.ID, ord.Synthetic.InitialQueueQty)
+			slog.Debug("📝 待ち行列の監視を開始",
+				slog.String("symbol", ord.Symbol),
+				slog.String("orderID", ord.ID),
+				slog.Float64("queue", ord.Synthetic.InitialQueueQty),
+			)
 			return
 		}
 
