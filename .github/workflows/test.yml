@@ -22,5 +22,22 @@ jobs:
       - name: Install dependencies
         run: go mod download
 
+      - name: Run go vet
+        run: go vet ./...
+
       - name: Run tests
         run: go test -race -v ./...
+
+  python-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Cloud Functions unit tests
+        run: python3 -m unittest discover -s gcp/functions -p "test_*.py" -v
