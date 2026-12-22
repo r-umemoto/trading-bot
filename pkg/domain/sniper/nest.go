@@ -547,6 +547,20 @@ func (n *SniperNest) RevertOrderStatus(sniperID string, ord *order.Order, status
 	n.orders.RevertOrderStatus(sniperID, ord, status)
 }
 
+// MarkOrderCancelSent は PositionCleaner 等の外部キャンセル実行後に、ドメイン本体の実注文を CANCEL_SENT に遷移させます。
+func (n *SniperNest) MarkOrderCancelSent(orderID string, sentAt time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.orders.MarkOrderCancelSent(orderID, sentAt)
+}
+
+// CancelPendingOrder は未送信（IsPending）の実注文をローカルで CANCELED / CLOSED 状態に遷移させます。
+func (n *SniperNest) CancelPendingOrder(orderID string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.orders.CancelPendingOrder(orderID)
+}
+
 func (n *SniperNest) addOrderLocked(sniperID string, ord *order.Order) {
 	n.orders.Add(sniperID, ord)
 	if ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT && ord.Request != nil {
