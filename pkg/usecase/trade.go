@@ -1,4 +1,3 @@
-// internal/usecase/trade_usecase.go
 package usecase
 
 import (

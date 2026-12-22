@@ -1,4 +1,3 @@
-// cmd/bot/engine.go
 package engine
 
 import (

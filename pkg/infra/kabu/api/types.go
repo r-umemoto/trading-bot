@@ -1,11 +1,14 @@
 package api
 
-type ExchageType int32
+type ExchangeType int32
+
+// ExchageType は後方互換性のための型エイリアスです。新規コードでは ExchangeType を使用してください。
+type ExchageType = ExchangeType
 
 const (
-	EXCHANGE_TYPE_TOSHO     ExchageType = 1
-	EXCHANGE_TYPE_TOSHO_PLS ExchageType = 27
-	EXCHANGE_TYPE_TOSHO_SOR ExchageType = 9
+	EXCHANGE_TYPE_TOSHO     ExchangeType = 1
+	EXCHANGE_TYPE_TOSHO_PLS ExchangeType = 27
+	EXCHANGE_TYPE_TOSHO_SOR ExchangeType = 9
 )
 
 type Side string

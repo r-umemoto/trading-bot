@@ -288,6 +288,8 @@ func handleToken(w http.ResponseWriter, r *http.Request) {
 }
 
 // 1. 固定で返していた建玉データを「書き換え可能な変数」として外に出す
+var mockStateMu sync.RWMutex
+
 var mockPositions = []map[string]interface{}{
 	{
 		"ExecutionID":     "exec_001",
@@ -309,6 +311,8 @@ var mockOrders = []map[string]interface{}{}
 func handlePositions(w http.ResponseWriter, r *http.Request) {
 	fmt.Println("[Mock] 📦 建玉照会リクエストを受信しました")
 
+	mockStateMu.RLock()
+	defer mockStateMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(mockPositions)
 }
@@ -351,6 +355,7 @@ func handleSendOrder(w http.ResponseWriter, r *http.Request) {
 
 		// 2. 建玉の管理
 		// 信用区分 CashMargin: 2=信用新規(Entry), 3=信用返済(Exit)
+		mockStateMu.Lock()
 		if req.CashMargin == 2 {
 			// 新規建て（ロング/ショート）
 			mockPositions = append(mockPositions, map[string]interface{}{
@@ -440,6 +445,7 @@ func handleSendOrder(w http.ResponseWriter, r *http.Request) {
 				"RecType":      8,
 			}},
 		})
+		mockStateMu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(response)
@@ -454,6 +460,8 @@ func handleSendOrder(w http.ResponseWriter, r *http.Request) {
 func handleOrders(w http.ResponseWriter, r *http.Request) {
 	fmt.Println("[Mock] 📋 注文照会(Orders)リクエストを受信しました")
 
+	mockStateMu.RLock()
+	defer mockStateMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(mockOrders)
 }

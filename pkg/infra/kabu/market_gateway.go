@@ -554,7 +554,7 @@ func (m *MarketGateway) GetPositions(ctx context.Context, product order.ProductT
 	arg := api.ProductMargin
 	if product != order.PRODUCT_MARGIN {
 		// 現状は信用取引しかしてない
-		return nil, fmt.Errorf("prodcutが不正です %d", product)
+		return nil, fmt.Errorf("productが不正です %d", product)
 	}
 	positions, err := m.client.GetPositionsContext(ctx, arg)
 	if err != nil {

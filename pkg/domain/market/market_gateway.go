@@ -9,10 +9,14 @@ import (
 	"github.com/r-umemoto/trading-bot/pkg/domain/tick"
 )
 
-type ResisterSymbolRequest struct {
+// RegisterSymbolRequest は監視銘柄の登録リクエストを表します。
+type RegisterSymbolRequest struct {
 	Symbol   string
 	Exchange order.ExchangeMarket
 }
+
+// ResisterSymbolRequest は後方互換性のための型エイリアスです。新規コードでは RegisterSymbolRequest を使用してください。
+type ResisterSymbolRequest = RegisterSymbolRequest
 
 type MarketChannels struct {
 	Ticks  map[string]<-chan tick.Tick
@@ -38,7 +42,7 @@ type MarketGateway interface {
 	GetPositions(ctx context.Context, product order.ProductType) ([]position.Position, error)
 	GetOrders(ctx context.Context) (order.Orders, error)
 	GetSymbol(ctx context.Context, symbol string, exchange order.ExchangeMarket) (symbol.Symbol, error)
-	RegisterSymbol(ctx context.Context, req ResisterSymbolRequest) error
-	RegisterSymbols(ctx context.Context, reqs []ResisterSymbolRequest) error
+	RegisterSymbol(ctx context.Context, req RegisterSymbolRequest) error
+	RegisterSymbols(ctx context.Context, reqs []RegisterSymbolRequest) error
 	UnregisterSymbolAll(ctx context.Context) error
 }
