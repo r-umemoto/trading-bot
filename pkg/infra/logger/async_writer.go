@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,7 @@ type AsyncWriter struct {
 	closed     bool
 	closeOnce  sync.Once
 	flushReq   chan chan struct{}
+	dropped    atomic.Uint64
 }
 
 // NewAsyncWriter は指定されたバッファサイズで非同期Writerを生成します。
@@ -44,21 +46,31 @@ func NewAsyncWriter(w io.Writer, bufferSize int) *AsyncWriter {
 	return aw
 }
 
-// Write はログバイト列をキューに送信して即時リターンします。
+// Write はログバイト列をキューに非同期送信して即時リターンします。
+// キューが満杯の場合はメインループの遅延を防ぐためドロップし、DroppedCount を加算します。
 // 呼び出し元のスライス再利用に備えて内部でメモリコピーを行います。
 func (aw *AsyncWriter) Write(p []byte) (n int, err error) {
-	// 呼び出し元のバッファ再利用によるデータ競合を防ぐためコピー
-	data := make([]byte, len(p))
-	copy(data, p)
-
 	aw.mu.RLock()
 	defer aw.mu.RUnlock()
 	if aw.closed {
 		return 0, ErrClosed
 	}
 
-	aw.queue <- data
+	// 呼び出し元のバッファ再利用によるデータ競合を防ぐためコピー
+	data := make([]byte, len(p))
+	copy(data, p)
+
+	select {
+	case aw.queue <- data:
+	default:
+		aw.dropped.Add(1)
+	}
 	return len(p), nil
+}
+
+// DroppedCount はキュー満杯によりドロップされたログ書き込み件数を返します。
+func (aw *AsyncWriter) DroppedCount() uint64 {
+	return aw.dropped.Load()
 }
 
 // worker はバックグラウンドでチャネルを監視し、bufio経由で一括書き込みおよび定期フラッシュを行います。
