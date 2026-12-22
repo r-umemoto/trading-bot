@@ -91,3 +91,22 @@ func TestIsServiceAccountKeyFile(t *testing.T) {
 		t.Errorf("expected non-service-account JSON to be rejected")
 	}
 }
+
+func TestFindServiceAccountKeyInDir_FallbacksPastNonSADaytradeJSON(t *testing.T) {
+	dir := t.TempDir()
+
+	// 非SA の daytrade-agent-*.json と本物の *credential*.json が同居しているケース
+	nonSA := filepath.Join(dir, "daytrade-agent-config.json")
+	if err := os.WriteFile(nonSA, []byte(`{"env":"dev"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	validSA := filepath.Join(dir, "gcp_credential.json")
+	if err := os.WriteFile(validSA, []byte(`{"type":"service_account","project_id":"demo","client_email":"a@demo.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := findServiceAccountKeyInDir(dir)
+	if got != validSA {
+		t.Fatalf("expected %q, got %q", validSA, got)
+	}
+}

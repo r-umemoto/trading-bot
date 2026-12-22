@@ -262,18 +262,9 @@ func resolveCredentialsAndProject(customProject string) (string, string) {
 	creds := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
 	if creds == "" || !fileExists(creds) {
 		for _, dir := range searchDirs {
-			candidates, _ := filepath.Glob(filepath.Join(dir, "daytrade-agent-*.json"))
-			if len(candidates) == 0 {
-				candidates, _ = filepath.Glob(filepath.Join(dir, "*credential*.json"))
-			}
-			for _, candidate := range candidates {
-				if isServiceAccountKeyFile(candidate) {
-					creds = candidate
-					os.Setenv("GOOGLE_APPLICATION_CREDENTIALS", creds)
-					break
-				}
-			}
-			if creds != "" && fileExists(creds) {
+			if found := findServiceAccountKeyInDir(dir); found != "" {
+				creds = found
+				os.Setenv("GOOGLE_APPLICATION_CREDENTIALS", creds)
 				break
 			}
 		}
@@ -299,6 +290,24 @@ func resolveCredentialsAndProject(customProject string) (string, string) {
 func fileExists(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && !fi.IsDir()
+}
+
+func findServiceAccountKeyInDir(dir string) string {
+	candidates, _ := filepath.Glob(filepath.Join(dir, "daytrade-agent-*.json"))
+	more, _ := filepath.Glob(filepath.Join(dir, "*credential*.json"))
+	candidates = append(candidates, more...)
+
+	seen := make(map[string]bool, len(candidates))
+	for _, candidate := range candidates {
+		if seen[candidate] {
+			continue
+		}
+		seen[candidate] = true
+		if isServiceAccountKeyFile(candidate) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func isServiceAccountKeyFile(jsonPath string) bool {
