@@ -71,3 +71,23 @@ func TestLoadAndValidateWeeklyReport(t *testing.T) {
 		t.Fatalf("expected error for tweet_text exceeding 280 weight")
 	}
 }
+
+func TestIsServiceAccountKeyFile(t *testing.T) {
+	dir := t.TempDir()
+
+	validPath := filepath.Join(dir, "valid_credential.json")
+	if err := os.WriteFile(validPath, []byte(`{"type":"service_account","project_id":"demo","client_email":"a@demo.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !isServiceAccountKeyFile(validPath) {
+		t.Errorf("expected valid service account JSON to be accepted")
+	}
+
+	nonSAPath := filepath.Join(dir, "other_credential.json")
+	if err := os.WriteFile(nonSAPath, []byte(`{"note":"not a gcp service account"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if isServiceAccountKeyFile(nonSAPath) {
+		t.Errorf("expected non-service-account JSON to be rejected")
+	}
+}

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"github.com/joho/godotenv"
 	"github.com/r-umemoto/trading-bot/pkg/domain/report"
 	reportinfra "github.com/r-umemoto/trading-bot/pkg/infra/report"
 )
@@ -250,10 +250,12 @@ func resolveCredentialsAndProject(customProject string) (string, string) {
 		}
 	}
 
-	// 1. .env を探索して環境変数に読み込み
+	// 1. .env を探索して環境変数に読み込み（既存環境変数は上書きしない）
 	for _, dir := range searchDirs {
 		envPath := filepath.Join(dir, ".env")
-		loadDotEnv(envPath)
+		if fileExists(envPath) {
+			_ = godotenv.Load(envPath)
+		}
 	}
 
 	// 2. GOOGLE_APPLICATION_CREDENTIALS の解決
@@ -264,9 +266,14 @@ func resolveCredentialsAndProject(customProject string) (string, string) {
 			if len(candidates) == 0 {
 				candidates, _ = filepath.Glob(filepath.Join(dir, "*credential*.json"))
 			}
-			if len(candidates) > 0 {
-				creds = candidates[0]
-				os.Setenv("GOOGLE_APPLICATION_CREDENTIALS", creds)
+			for _, candidate := range candidates {
+				if isServiceAccountKeyFile(candidate) {
+					creds = candidate
+					os.Setenv("GOOGLE_APPLICATION_CREDENTIALS", creds)
+					break
+				}
+			}
+			if creds != "" && fileExists(creds) {
 				break
 			}
 		}
@@ -294,26 +301,20 @@ func fileExists(p string) bool {
 	return err == nil && !fi.IsDir()
 }
 
-func loadDotEnv(p string) {
-	f, err := os.Open(p)
+func isServiceAccountKeyFile(jsonPath string) bool {
+	data, err := os.ReadFile(jsonPath)
 	if err != nil {
-		return
+		return false
 	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
-			continue
-		}
-		parts := strings.SplitN(line, "=", 2)
-		k := strings.TrimSpace(parts[0])
-		v := strings.TrimSpace(parts[1])
-		if k != "" && os.Getenv(k) == "" {
-			os.Setenv(k, v)
-		}
+	var sa struct {
+		Type        string `json:"type"`
+		ClientEmail string `json:"client_email"`
+		PrivateKey  string `json:"private_key"`
 	}
+	if err := json.Unmarshal(data, &sa); err != nil {
+		return false
+	}
+	return sa.Type == "service_account" && sa.ClientEmail != "" && sa.PrivateKey != ""
 }
 
 func extractProjectID(jsonPath string) (string, error) {
