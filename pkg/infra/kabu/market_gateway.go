@@ -41,6 +41,8 @@ func NewMarketGateway(client *api.KabuClient, wsClient *api.WSClient) *MarketGat
 		firedExecutions:     make(map[string]bool),
 		inFlightExecutions:  make(map[string]bool),
 		failedExecAttempts:  make(map[string]int),
+		completedChildSeen:  make(map[string]time.Time),
+		ifdChildRetainTTL:   defaultIFDChildRetainTTL,
 		registeredSymbols:   make(map[string]market.ResisterSymbolRequest),
 		shortDisabledUntil:  make(map[string]time.Time),
 		dataDir:             "./data",
@@ -90,6 +92,8 @@ type MarketGateway struct {
 	firedExecutions     map[string]bool                  // Key: Execution ID -> Value: Confirmed child order sent
 	inFlightExecutions  map[string]bool                  // Key: Execution ID -> Value: Child order currently in-flight
 	failedExecAttempts  map[string]int                   // Key: Execution ID -> Value: Consecutive failed attempts
+	completedChildSeen  map[string]time.Time             // Key: Child Broker ID -> Value: First completed observation time
+	ifdChildRetainTTL   time.Duration                    // 完了済み IFD 子注文メタ情報の保持期間（デフォルト 30秒）
 
 	// Registered symbols tracking for reconnection
 	regMu             sync.RWMutex
@@ -107,7 +111,10 @@ type MarketGateway struct {
 	dispatcherAfterStop func() bool
 }
 
-const maxIFDRetryAttempts = 5
+const (
+	maxIFDRetryAttempts      = 5
+	defaultIFDChildRetainTTL = 30 * time.Second
+)
 
 // SetDataDir は Tick 収録用 CSV の保存ルートディレクトリを設定します（デフォルト: "./data"）。
 func (m *MarketGateway) SetDataDir(dir string) {
@@ -672,11 +679,37 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 	m.ifdMu.Lock()
 	defer m.ifdMu.Unlock()
 
-	if len(m.ifdTracker) == 0 {
+	if len(m.ifdTracker) == 0 && len(m.childToParent) == 0 && len(m.childClosePositions) == 0 {
 		return
 	}
 
+	now := time.Now()
+	retainTTL := m.ifdChildRetainTTL
+	if retainTTL <= 0 {
+		retainTTL = defaultIFDChildRetainTTL
+	}
+
 	for _, ord := range ords.Orders {
+		// 完了済みの IFD 子注文メタ情報 (childToParent / childClosePositions) は、
+		// OrderTracker への配信猶予期間（retainTTL）経過後に解放してメモリリークを防ぐ
+		if ord.IsCompleted() {
+			_, hasParent := m.childToParent[ord.ID]
+			_, hasClose := m.childClosePositions[ord.ID]
+			if hasParent || hasClose {
+				if m.completedChildSeen == nil {
+					m.completedChildSeen = make(map[string]time.Time)
+				}
+				firstSeen, exists := m.completedChildSeen[ord.ID]
+				if !exists {
+					m.completedChildSeen[ord.ID] = now
+				} else if now.Sub(firstSeen) >= retainTTL {
+					delete(m.childToParent, ord.ID)
+					delete(m.childClosePositions, ord.ID)
+					delete(m.completedChildSeen, ord.ID)
+				}
+			}
+		}
+
 		childTemplate, tracked := m.ifdTracker[ord.ID]
 		if !tracked {
 			continue
@@ -743,9 +776,13 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 		}
 
 		// 親注文が完全に終了（完全約定、キャンセル、失効）し、
-		// かつすべての約定に対して決済が確定（またはリトライ上限到達）したら、トラッカーから削除する
+		// かつすべての約定に対して決済が確定（またはリトライ上限到達）したら、トラッカーおよび約定追跡マップから解放する
 		if ord.IsCompleted() && m.allExecutionsResolved(ord) {
 			delete(m.ifdTracker, ord.ID)
+			for _, exec := range ord.Executions {
+				delete(m.firedExecutions, exec.ID)
+				delete(m.failedExecAttempts, exec.ID)
+			}
 		}
 	}
 }

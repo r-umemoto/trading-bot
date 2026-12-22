@@ -1082,3 +1082,57 @@ func TestMarketGateway_SendAndCancelBeforeListen_DoesNotDeadlock(t *testing.T) {
 	gateway.Close()
 }
 
+func TestMarketGateway_CheckAndFireIFD_PrunesCompletedTrackingMaps(t *testing.T) {
+	mockClient := &MockKabuClient{}
+	gateway := NewMarketGateway(nil, nil)
+	gateway.client = mockClient
+	gateway.ifdChildRetainTTL = 20 * time.Millisecond
+
+	parentOrd := order.NewOrder("parent-done", "7203", order.ACTION_BUY, 2000, 100)
+	parentOrd.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+	parentOrd.AddExecution(order.Execution{ID: "exec-done-1", Price: 2000, Qty: 100})
+
+	childOrd := order.NewOrder("child-done", "7203", order.ACTION_SELL, 2050, 100)
+	childOrd.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+
+	gateway.ifdMu.Lock()
+	gateway.ifdTracker["parent-done"] = order.NewOrder("tpl", "7203", order.ACTION_SELL, 2050, 100)
+	gateway.firedExecutions["exec-done-1"] = true
+	gateway.failedExecAttempts["exec-done-1"] = 1
+	gateway.childToParent["child-done"] = "parent-done"
+	gateway.childClosePositions["child-done"] = []order.ClosePosition{{HoldID: "exec-done-1", Qty: 100}}
+	gateway.ifdMu.Unlock()
+
+	report := order.Orders{Orders: []order.Order{*parentOrd, *childOrd}}
+
+	// 1回目: 親完了により ifdTracker / firedExecutions / failedExecAttempts は即解放される。
+	// 子注文メタ情報は配信猶予期間（TTL）内のためまだ残る。
+	gateway.checkAndFireIFD(context.Background(), report)
+
+	gateway.ifdMu.Lock()
+	if _, ok := gateway.ifdTracker["parent-done"]; ok {
+		t.Error("expected parent-done to be removed from ifdTracker")
+	}
+	if _, ok := gateway.firedExecutions["exec-done-1"]; ok {
+		t.Error("expected exec-done-1 to be pruned from firedExecutions")
+	}
+	if _, ok := gateway.failedExecAttempts["exec-done-1"]; ok {
+		t.Error("expected exec-done-1 to be pruned from failedExecAttempts")
+	}
+	if _, ok := gateway.childToParent["child-done"]; !ok {
+		t.Error("expected child-done to remain in childToParent during retain TTL")
+	}
+	gateway.ifdMu.Unlock()
+
+	// 2回目: TTL 経過後に childToParent / childClosePositions / completedChildSeen が解放されること
+	time.Sleep(30 * time.Millisecond)
+	gateway.checkAndFireIFD(context.Background(), report)
+
+	gateway.ifdMu.Lock()
+	defer gateway.ifdMu.Unlock()
+	if len(gateway.childToParent) != 0 || len(gateway.childClosePositions) != 0 || len(gateway.completedChildSeen) != 0 {
+		t.Fatalf("expected completed child maps to be pruned, got childToParent=%v childClosePositions=%v seen=%v",
+			gateway.childToParent, gateway.childClosePositions, gateway.completedChildSeen)
+	}
+}
+
