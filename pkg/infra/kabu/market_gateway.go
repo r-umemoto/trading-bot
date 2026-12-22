@@ -43,7 +43,7 @@ func NewMarketGateway(client *api.KabuClient, wsClient *api.WSClient) *MarketGat
 		failedExecAttempts:  make(map[string]int),
 		registeredSymbols:   make(map[string]market.ResisterSymbolRequest),
 		shortDisabledUntil:  make(map[string]time.Time),
-		dataDir:             "./data",
+		dataDir:             "./data/ticks",
 	}
 	kabuProvider := NewKabuHistoricalFeederProvider(m.client)
 	m.dataPool = tick.NewDefaultDataPool(kabuProvider)
@@ -109,7 +109,7 @@ type MarketGateway struct {
 
 const maxIFDRetryAttempts = 5
 
-// SetDataDir は Tick 収録用 CSV の保存ルートディレクトリを設定します（デフォルト: "./data"）。
+// SetDataDir は Tick 収録用 CSV の保存ルートディレクトリを設定します（デフォルト: "./data/ticks"）。
 func (m *MarketGateway) SetDataDir(dir string) {
 	m.csvLoggerMu.Lock()
 	defer m.csvLoggerMu.Unlock()
@@ -125,7 +125,7 @@ func (m *MarketGateway) Listen(ctx context.Context) (*market.MarketChannels, err
 	m.csvLoggerMu.Lock()
 	baseDir := m.dataDir
 	if baseDir == "" {
-		baseDir = "./data"
+		baseDir = "./data/ticks"
 	}
 	m.csvLoggerMu.Unlock()
 	csvLogger, err := storage.NewCSVLogger("all", today, filepath.Join(baseDir, today))
