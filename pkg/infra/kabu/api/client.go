@@ -1,22 +1,29 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
 )
 
+const defaultTokenRefreshCooldown = 5 * time.Second
+
 // KabuClient はkabuステーションAPIと通信するためのクライアント構造体です
 type KabuClient struct {
-	BaseURL     string
-	Token       string
-	ApiPassword string
-	HTTPClient  *http.Client
-	tokenMu     sync.RWMutex
+	BaseURL              string
+	Token                string
+	ApiPassword          string
+	HTTPClient           *http.Client
+	TokenRefreshCooldown time.Duration // HTTP 401時の自動トークン再取得クールダウン（0の場合は5秒）
+	tokenMu              sync.RWMutex
+	refreshMu            sync.Mutex
+	lastRefreshAt        time.Time
 }
 
 // NewKabuClient は新しいAPIクライアントを生成するコンストラクタです
@@ -45,22 +52,82 @@ func (c *KabuClient) getToken() string {
 
 // doRequest はすべてのAPI呼び出しの基盤となる内部メソッドです。
 // ここでURLの結合と、共通ヘッダー（トークンなど）のセットを必ず行います。
+// 稼働中にトークンが失効（HTTP 401）した場合は、クールダウン・排他制御付きで自動的にトークンを再取得し1回だけリトライします。
 func (c *KabuClient) doRequest(ctx context.Context, method, endpoint string, body io.Reader) (*http.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+endpoint, body)
+
+	var bodyBytes []byte
+	if body != nil {
+		var err error
+		bodyBytes, err = io.ReadAll(body)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sendOnce := func() (*http.Response, string, error) {
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+endpoint, bodyReader)
+		if err != nil {
+			return nil, "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		usedToken := c.getToken()
+		if usedToken != "" {
+			req.Header.Set("X-API-KEY", usedToken)
+		}
+		resp, err := c.HTTPClient.Do(req)
+		return resp, usedToken, err
+	}
+
+	resp, usedToken, err := sendOnce()
 	if err != nil {
 		return nil, err
 	}
 
-	// 共通ヘッダーの自動セット
-	req.Header.Set("Content-Type", "application/json")
-	if token := c.getToken(); token != "" {
-		req.Header.Set("X-API-KEY", token)
+	if resp.StatusCode == http.StatusUnauthorized && endpoint != "/token" && c.ApiPassword != "" {
+		if c.refreshTokenIfNeeded(ctx, usedToken) {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			resp, _, err = sendOnce()
+			return resp, err
+		}
 	}
 
-	return c.HTTPClient.Do(req)
+	return resp, nil
+}
+
+// refreshTokenIfNeeded は HTTP 401 検知時に排他制御・クールダウン付きでトークンを再取得します。
+// リトライ可能な新トークンが確保できた場合に true を返します。
+func (c *KabuClient) refreshTokenIfNeeded(ctx context.Context, failedToken string) bool {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	// 他のゴルーチンが既に別トークンへ更新済みなら /token を叩かずにリトライを許可する
+	if cur := c.getToken(); cur != "" && cur != failedToken {
+		return true
+	}
+
+	cooldown := c.TokenRefreshCooldown
+	if cooldown <= 0 {
+		cooldown = defaultTokenRefreshCooldown
+	}
+	if !c.lastRefreshAt.IsZero() && time.Since(c.lastRefreshAt) < cooldown {
+		return false
+	}
+
+	c.lastRefreshAt = time.Now()
+	if err := c.GetTokenContext(ctx); err != nil {
+		slog.Warn("⚠️ HTTP 401 検知後のトークン自動再取得に失敗しました", slog.Any("error", err))
+		return false
+	}
+	slog.Info("🔑 HTTP 401 を検知したため API トークンを自動再取得しました")
+	return true
 }
 
 // KabuAPIError はkabuステーションAPIが正常コード(200)以外を返した際のエラー情報です
