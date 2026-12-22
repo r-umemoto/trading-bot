@@ -193,6 +193,10 @@ def post_to_x(cloudevent):
     # Xへの投稿テキストの生成
     try:
         if report_data.get("report_type") == "weekly":
+            # weekly_health_report HTTP Function が直接投稿管理しているドキュメントは二重投稿を防止
+            if report_data.get("post_status") in ("posting", "posted"):
+                print(f"Weekly report already managed by HTTP function (post_status={report_data.get('post_status')}). Skipping Eventarc tweet.")
+                return "Weekly report managed by HTTP function skipped", 200
             tweet_text = generate_weekly_tweet(report_data)
             if not tweet_text:
                 print("Weekly report has empty tweet_text. Skipping tweet.")
@@ -521,17 +525,19 @@ def weekly_health_report(request):
 
     db = gcfirestore.Client()
 
-    # 重複投稿チェック（dry_run 以外）
+    # 重複投稿の事前チェック（dry_run 以外。最終的な排他は create() で原子的に保証する）
     weekly_doc_ref = db.collection("weekly_reports").document(week_id)
     if not dry_run and weekly_doc_ref.get().exists:
         msg = {"status": "skipped", "reason": "already_posted", "week_id": week_id}
         print(f"Weekly report already posted: {week_id}")
         return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
+    # ドキュメントID (YYYY-MM-DD) で範囲クエリすることで date フィールド欠落ドキュメントの取りこぼしを防ぐ
+    daily_col = db.collection("daily_reports")
     docs = (
-        db.collection("daily_reports")
-        .where("date", ">=", query_start.isoformat())
-        .where("date", "<=", week_end.isoformat())
+        daily_col
+        .where("__name__", ">=", daily_col.document(query_start.isoformat()))
+        .where("__name__", "<=", daily_col.document(week_end.isoformat()))
         .stream()
     )
 
@@ -575,6 +581,24 @@ def weekly_health_report(request):
         print(f"[DRY-RUN] Weekly tweet ({week_id}): {tweet_text.replace(chr(10), ' | ')}")
         return (json.dumps(result, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
+    # ツイート前に原子的にロックドキュメントを作成（並列実行・リトライ時の二重投稿を防止）
+    try:
+        weekly_doc_ref.create({
+            "week_id": week_id,
+            "report_type": "weekly",
+            "post_status": "posting",
+            "tweet_text": tweet_text,
+            "summary": summary,
+            "created_at": datetime.datetime.now(_JST).isoformat(),
+        })
+    except Exception as e:
+        if type(e).__name__ == "AlreadyExists" or "AlreadyExists" in str(e):
+            msg = {"status": "skipped", "reason": "already_posted", "week_id": week_id}
+            print(f"Weekly report lock already exists: {week_id}")
+            return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+        print(f"Error creating weekly report lock ({week_id}): {e}")
+        return (json.dumps({"error": str(e)}), 500, {"Content-Type": "application/json"})
+
     try:
         client = get_x_client()
         response = client.create_tweet(text=tweet_text)
@@ -582,16 +606,22 @@ def weekly_health_report(request):
         print(f"Successfully tweeted weekly report ({week_id})! Tweet ID: {tweet_id}")
     except Exception as e:
         print(f"Error during weekly tweeting: {e}")
+        try:
+            weekly_doc_ref.delete()
+        except Exception as del_err:
+            print(f"Warning: failed to release weekly report lock ({week_id}): {del_err}")
         return (json.dumps({"error": str(e)}), 500, {"Content-Type": "application/json"})
 
-    weekly_doc_ref.set({
-        "week_id": week_id,
-        "report_type": "weekly",
-        "tweet_id": str(tweet_id),
-        "tweet_text": tweet_text,
-        "summary": summary,
-        "created_at": datetime.datetime.now(_JST).isoformat(),
-    })
+    try:
+        weekly_doc_ref.update({
+            "post_status": "posted",
+            "tweet_id": str(tweet_id),
+            "posted_at": datetime.datetime.now(_JST).isoformat(),
+        })
+    except Exception as e:
+        # ツイート自体は成功しロックも残っているため、リトライによる二重投稿を避けるため 200 で警告ログに留める
+        print(f"Warning: tweeted ({tweet_id}) but failed to update Firestore status for {week_id}: {e}")
+
     result["tweet_id"] = str(tweet_id)
     return (json.dumps(result, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
