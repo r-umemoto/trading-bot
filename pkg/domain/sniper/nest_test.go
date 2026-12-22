@@ -1737,3 +1737,95 @@ func TestSniperNest_AggregatedReconciliation_ClearsOpposingHoldEvenWhenNetPhysic
 		t.Fatalf("expected BUY EXIT 100 for sniper-short, got %+v", actions[0])
 	}
 }
+
+func TestSniperNest_AggregatedReconciliation_KeepHoldBeforeAddOn(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	stratA := &controllableStrategy{target: strategy.TargetPosition{Qty: 200, Price: 2000, OrderType: order.ORDER_TYPE_LIMIT}}
+	stratB := &controllableStrategy{target: strategy.TargetPosition{Qty: 100, Price: 2000, OrderType: order.ORDER_TYPE_LIMIT}}
+	stratC := &controllableStrategy{target: strategy.TargetPosition{Qty: -100, OrderType: order.ORDER_TYPE_MARKET}}
+
+	sA := NewSniper("sniper-a", sym, stratA, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	sB := NewSniper("sniper-b", sym, stratB, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	sC := NewSniper("sniper-c", sym, stratC, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("7203", sym, []*Sniper{sA, sB, sC}, nil)
+
+	// sniper-a (+100), sniper-b (+100) 保有中。Net目標 = +200 + +100 - 100 = +200
+	nest.positions.ApplyExecution("sniper-a", "7203", order.Execution{ID: "hold-a", Price: 2000, Qty: 100}, order.ACTION_BUY, nil, nil)
+	nest.positions.ApplyExecution("sniper-b", "7203", order.Execution{ID: "hold-b", Price: 2000, Qty: 100}, order.ACTION_BUY, nil, nil)
+
+	// パス1で両者の保有維持分 (+100, +100) が優先確保され、不要な往復売買（sniper-b決済＋sniper-a買い増し）が起きないこと
+	actions := nest.HandleTick(tick.Tick{Symbol: "7203", Price: 2005, CurrentPriceTime: time.Now()})
+	if len(actions) != 0 {
+		t.Fatalf("expected 0 actions when existing holdings match net target, got %d: %+v", len(actions), actions)
+	}
+}
+
+func TestSniperNest_AggregatedReconciliation_CancelsStaleDominantEntryWhenTargetDrops(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	stratA := &controllableStrategy{target: strategy.TargetPosition{Qty: 0}}
+	stratB := &controllableStrategy{target: strategy.TargetPosition{Qty: 200, Price: 2000, OrderType: order.ORDER_TYPE_LIMIT}}
+
+	sA := NewSniper("sniper-a", sym, stratA, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	sB := NewSniper("sniper-b", sym, stratB, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("7203", sym, []*Sniper{sA, sB}, nil)
+
+	// sniper-a が未約定の買い新規 100株 を残したまま目標 0 に変化
+	staleBuy := order.NewOrder("stale-buy-a", "7203", order.ACTION_BUY, 2000, 100,
+		order.WithType(order.ORDER_TYPE_LIMIT),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_ENTRY),
+	)
+	staleBuy.BypassTransition(order.ORDER_STATUS_WAITING, order.STATE_ACTIVE)
+	nest.AddOrder("sniper-a", staleBuy)
+
+	actions := nest.HandleTick(tick.Tick{Symbol: "7203", Price: 2005, CurrentPriceTime: time.Now()})
+
+	var canceledStale bool
+	var orderedB bool
+	for _, act := range actions {
+		switch b := act.Bullet.(type) {
+		case CancelBullet:
+			if act.SniperID == "sniper-a" && b.OrderID == "stale-buy-a" {
+				canceledStale = true
+			}
+		case OrderBullet:
+			if act.SniperID == "sniper-b" && b.Order.Action == order.ACTION_BUY && b.Order.OrderQty == 200 {
+				orderedB = true
+			}
+		}
+	}
+	if !canceledStale {
+		t.Fatalf("expected stale-buy-a to be canceled, got actions: %+v", actions)
+	}
+	if !orderedB {
+		t.Fatalf("expected sniper-b buy 200 order, got actions: %+v", actions)
+	}
+}
+
+func TestSniperNest_AggregatedReconciliation_CancelsPendingAddOnWhenCappedToHoldQty(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	stratA := &controllableStrategy{target: strategy.TargetPosition{Qty: 200, Price: 2000, OrderType: order.ORDER_TYPE_LIMIT}}
+	stratB := &controllableStrategy{target: strategy.TargetPosition{Qty: -100, OrderType: order.ORDER_TYPE_MARKET}}
+
+	sA := NewSniper("sniper-a", sym, stratA, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	sB := NewSniper("sniper-b", sym, stratB, &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("7203", sym, []*Sniper{sA, sB}, nil)
+
+	// sniper-a が +100 保有中かつ未約定の買い増し新規 100株 を出している状態
+	nest.positions.ApplyExecution("sniper-a", "7203", order.Execution{ID: "hold-a", Price: 2000, Qty: 100}, order.ACTION_BUY, nil, nil)
+	addOnBuy := order.NewOrder("addon-buy-a", "7203", order.ACTION_BUY, 2000, 100,
+		order.WithType(order.ORDER_TYPE_LIMIT),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_ENTRY),
+	)
+	addOnBuy.BypassTransition(order.ORDER_STATUS_WAITING, order.STATE_ACTIVE)
+	nest.AddOrder("sniper-a", addOnBuy)
+
+	// Net = +200 - 100 = +100 (保有数と同額にキャップ -> 積み増し枠 0 -> addon-buy-a がキャンセルされること)
+	actions := nest.HandleTick(tick.Tick{Symbol: "7203", Price: 2005, CurrentPriceTime: time.Now()})
+	if len(actions) != 1 {
+		t.Fatalf("expected 1 cancel action for addon-buy-a, got %d: %+v", len(actions), actions)
+	}
+	cb, ok := actions[0].Bullet.(CancelBullet)
+	if !ok || actions[0].SniperID != "sniper-a" || cb.OrderID != "addon-buy-a" {
+		t.Fatalf("expected CancelBullet for sniper-a/addon-buy-a, got %+v", actions[0])
+	}
+}
