@@ -5,3 +5,7 @@ data
 logs/
 backtest_logs/
 bin/
+daytrade-agent-*.json
+*credential*.json
+__pycache__/
+*.pyc
