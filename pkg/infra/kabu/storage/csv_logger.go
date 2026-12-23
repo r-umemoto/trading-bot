@@ -1,4 +1,3 @@
-// internal/infrastructure/storage/csv_logger.go
 package storage
 
 import (
