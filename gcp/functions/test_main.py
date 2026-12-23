@@ -211,5 +211,155 @@ class TestGenerateTweet(unittest.TestCase):
         self.assertIn("遅延悪化", tweet)
 
 
+class _AlreadyExists(Exception):
+    pass
+
+
+class TestWeeklyHealthReportAtomicLock(unittest.TestCase):
+    def _make_fake_firestore(self, daily_docs, lock_already_exists=False, update_fails=False):
+        state = {"created": [], "updated": [], "deleted": 0, "where_fields": []}
+
+        class FakeSnap:
+            def __init__(self, doc_id, data, exists=True):
+                self.id = doc_id
+                self._data = data
+                self.exists = exists
+
+            def to_dict(self):
+                return dict(self._data)
+
+        class FakeDocRef:
+            def __init__(self, col_name, doc_id):
+                self.col_name = col_name
+                self.id = doc_id
+
+            def get(self):
+                return FakeSnap(self.id, {}, exists=False)
+
+            def create(self, payload):
+                if lock_already_exists:
+                    raise _AlreadyExists("AlreadyExists")
+                state["created"].append(payload)
+
+            def update(self, payload):
+                if update_fails:
+                    raise RuntimeError("firestore update timeout")
+                state["updated"].append(payload)
+
+            def delete(self):
+                state["deleted"] += 1
+
+        class FakeCollection:
+            def __init__(self, name):
+                self.name = name
+
+            def document(self, doc_id):
+                return FakeDocRef(self.name, doc_id)
+
+            def where(self, field, op, val):
+                state["where_fields"].append(field)
+                return self
+
+            def stream(self):
+                return [FakeSnap(k, v) for k, v in daily_docs.items()]
+
+        class FakeClient:
+            def collection(self, name):
+                return FakeCollection(name)
+
+        return FakeClient, state
+
+    def test_creates_lock_before_tweet_and_updates_after(self):
+        daily_docs = {
+            "2026-12-17": {
+                "total": {"trades": 5, "wins": 3, "losses": 2, "draws": 0, "total_pnl": 2000.0},
+            }
+        }
+        FakeClient, state = self._make_fake_firestore(daily_docs)
+        fake_gc_fs = types.ModuleType("google.cloud.firestore")
+        fake_gc_fs.Client = FakeClient
+        fake_gc = types.ModuleType("google.cloud")
+        fake_gc.firestore = fake_gc_fs
+
+        calls = []
+
+        class FakeXClient:
+            def create_tweet(self, text):
+                calls.append(("tweet", len(state["created"])))
+                return types.SimpleNamespace(data={"id": "tw-123"})
+
+        orig_get_x = main.get_x_client
+        orig_gc = sys.modules.get("google.cloud")
+        orig_gc_fs = sys.modules.get("google.cloud.firestore")
+        try:
+            sys.modules["google.cloud"] = fake_gc
+            sys.modules["google.cloud.firestore"] = fake_gc_fs
+            main.get_x_client = lambda: FakeXClient()
+            req = types.SimpleNamespace(args={"date": "2026-12-19"})
+            body, status, _ = main.weekly_health_report(req)
+        finally:
+            main.get_x_client = orig_get_x
+            if orig_gc is None:
+                sys.modules.pop("google.cloud", None)
+            else:
+                sys.modules["google.cloud"] = orig_gc
+            if orig_gc_fs is None:
+                sys.modules.pop("google.cloud.firestore", None)
+            else:
+                sys.modules["google.cloud.firestore"] = orig_gc_fs
+
+        self.assertEqual(status, 200)
+        # create() が tweet より先に呼ばれていること
+        self.assertEqual(calls, [("tweet", 1)])
+        self.assertEqual(state["created"][0]["post_status"], "posting")
+        self.assertEqual(state["updated"][0]["post_status"], "posted")
+        self.assertEqual(state["updated"][0]["tweet_id"], "tw-123")
+        # ドキュメントID (__name__) ベースのクエリであること
+        self.assertEqual(state["where_fields"], ["__name__", "__name__"])
+
+    def test_already_exists_skips_tweet(self):
+        daily_docs = {
+            "2026-12-17": {
+                "total": {"trades": 5, "wins": 3, "losses": 2, "draws": 0, "total_pnl": 2000.0},
+            }
+        }
+        FakeClient, _ = self._make_fake_firestore(daily_docs, lock_already_exists=True)
+        fake_gc_fs = types.ModuleType("google.cloud.firestore")
+        fake_gc_fs.Client = FakeClient
+        fake_gc = types.ModuleType("google.cloud")
+        fake_gc.firestore = fake_gc_fs
+
+        tweeted = []
+
+        class FakeXClient:
+            def create_tweet(self, text):
+                tweeted.append(text)
+                return types.SimpleNamespace(data={"id": "tw-dup"})
+
+        orig_get_x = main.get_x_client
+        orig_gc = sys.modules.get("google.cloud")
+        orig_gc_fs = sys.modules.get("google.cloud.firestore")
+        try:
+            sys.modules["google.cloud"] = fake_gc
+            sys.modules["google.cloud.firestore"] = fake_gc_fs
+            main.get_x_client = lambda: FakeXClient()
+            req = types.SimpleNamespace(args={"date": "2026-12-19"})
+            body, status, _ = main.weekly_health_report(req)
+        finally:
+            main.get_x_client = orig_get_x
+            if orig_gc is None:
+                sys.modules.pop("google.cloud", None)
+            else:
+                sys.modules["google.cloud"] = orig_gc
+            if orig_gc_fs is None:
+                sys.modules.pop("google.cloud.firestore", None)
+            else:
+                sys.modules["google.cloud.firestore"] = orig_gc_fs
+
+        self.assertEqual(status, 200)
+        self.assertEqual(tweeted, [])
+        self.assertIn("already_posted", body)
+
+
 if __name__ == "__main__":
     unittest.main()
