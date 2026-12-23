@@ -1,7 +1,6 @@
 package sniper
 
 import (
-	"fmt"
 	"log/slog"
 	"math"
 	"sync"
@@ -167,7 +166,7 @@ func (s *Sniper) GetLifecycle() LifecycleState {
 // スナイパー自身に次回Tickで手仕舞いさせたい場合は OrderlyExit を使用してください。
 func (s *Sniper) ForceExit() {
 	s.ForceStop()
-	fmt.Printf("🚨 [%s] 強制停止モードON。\n", s.Detail.Code)
+	s.Logger.Warn("🚨 強制停止モードON", slog.String("symbol", s.Detail.Code))
 }
 
 func (s *Sniper) GetSymbolCode() string {

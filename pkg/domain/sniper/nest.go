@@ -2,7 +2,6 @@ package sniper
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -99,21 +98,32 @@ func (n *SniperNest) evaluateSyntheticFills(s *Sniper, t tick.Tick) {
 
 		if policy.ShouldReset(curr, t) {
 			curr.ResetSynthetic()
-			fmt.Printf("🔄 [%s] 価格が離れたため疑似約定ステータスをリセットしました: %s\n", curr.Symbol, curr.ID)
+			n.Logger.Info("🔄 価格が離れたため疑似約定ステータスをリセットしました",
+				slog.String("symbol", curr.Symbol),
+				slog.String("orderID", curr.ID),
+			)
 			continue
 		}
 
 		if curr.IsFillExpected() {
 			if policy.ShouldTimeout(curr, t) {
 				curr.MarkAsTimedOut()
-				fmt.Printf("💔 [%s] 疑似約定がタイムアウトしました: %s\n", curr.Symbol, curr.ID)
+				n.Logger.Info("💔 疑似約定がタイムアウトしました",
+					slog.String("symbol", curr.Symbol),
+					slog.String("orderID", curr.ID),
+				)
 			}
 			continue
 		}
 
 		if policy.ShouldFill(curr, t) {
 			curr.MarkAsFillExpected(t.CurrentPriceTime)
-			fmt.Printf("⚡ [%s] 疑似約定を検知しました: %s (Price: %f, Tick: %f)\n", curr.Symbol, curr.ID, curr.OrderPrice, t.Price)
+			n.Logger.Info("⚡ 疑似約定を検知しました",
+				slog.String("symbol", curr.Symbol),
+				slog.String("orderID", curr.ID),
+				slog.Float64("order_price", curr.OrderPrice),
+				slog.Float64("tick_price", t.Price),
+			)
 		}
 	}
 }
@@ -893,8 +903,12 @@ func (n *SniperNest) ReconcileTarget(
 
 	afterCheck:
 		if shouldCancel {
-			fmt.Printf("🔄 [%s] 目標ポジション変更により矛盾注文(%s)をキャンセルします [Status:%v, Target:%f]\n",
-				n.Detail.Code, o.ID, o.Status(), effectiveTargetQty)
+			n.Logger.Info("🔄 目標ポジション変更により矛盾注文をキャンセルします",
+				slog.String("symbol", n.Detail.Code),
+				slog.String("orderID", o.ID),
+				slog.Any("status", o.Status()),
+				slog.Float64("target", effectiveTargetQty),
+			)
 			if o.InternalState() != order.STATE_PREPARING {
 				o.ToCancelSent()
 				o.CancelSentAt = now
@@ -1059,9 +1073,15 @@ func (n *SniperNest) ReconcileTarget(
 			return nil
 		}
 
-		fmt.Printf("🔄 [%s] 目標値変更により、既存注文(%s)を上書きします [Status:%v, OldQty:%f, NewQty:%f, OldPrice:%f, NewPrice:%f]\n",
-			n.Detail.Code, matchingOrder.ID, matchingOrder.Status(),
-			matchingOrder.OrderQty, desiredQty, matchingOrder.OrderPrice, desiredPrice)
+		n.Logger.Info("🔄 目標値変更により既存注文を上書きします",
+			slog.String("symbol", n.Detail.Code),
+			slog.String("orderID", matchingOrder.ID),
+			slog.Any("status", matchingOrder.Status()),
+			slog.Float64("old_qty", matchingOrder.OrderQty),
+			slog.Float64("new_qty", desiredQty),
+			slog.Float64("old_price", matchingOrder.OrderPrice),
+			slog.Float64("new_price", desiredPrice),
+		)
 
 		if !matchingOrder.CanCancel() {
 			// API送信中やキャンセル送信中のため、安全のため完了するまで上書きを保留する

@@ -372,7 +372,14 @@ func (m *MarketGateway) SendOrderRaw(ctx context.Context, input order.SendOrderI
 		ClosePositions:     closePositions,
 	}
 
-	fmt.Printf("発注完了 %+v\n", kabReq)
+	slog.Info("発注リクエスト送信",
+		slog.String("symbol", kabReq.Symbol),
+		slog.String("side", kabReq.Side),
+		slog.Int("cash_margin", kabReq.CashMargin),
+		slog.Float64("qty", kabReq.Qty),
+		slog.Float64("price", kabReq.Price),
+		slog.Int("front_order_type", int(kabReq.FrontOrderType)),
+	)
 
 	reqStart := time.Now()
 	resp, err := m.client.SendOrderContext(ctx, kabReq)
@@ -628,7 +635,7 @@ func (m *MarketGateway) startPollingLoop(ctx context.Context) {
 		case <-ticker.C:
 			ords, err := m.GetOrders(ctx)
 			if err != nil {
-				fmt.Printf("ポーリングエラー: %v\n", err)
+				slog.Warn("注文ポーリングエラー", slog.Any("error", err))
 				continue
 			}
 
@@ -689,8 +696,11 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 				continue
 			}
 
-			fmt.Printf("⚡ [MarketGateway] IFD部分約定を検知: 親注文(%s) 約定ID(%s) %.0f株 -> 子注文を即時発注します\n",
-				ord.ID, exec.ID, exec.Qty)
+			slog.Info("⚡ [MarketGateway] IFD部分約定を検知 -> 子注文を即時発注します",
+				slog.String("parentID", ord.ID),
+				slog.String("execID", exec.ID),
+				slog.Float64("qty", exec.Qty),
+			)
 
 			// 二重送信防止のため送信中・発火中マークを立て、失敗時はロールバックして次回ポーリングで再試行する
 			if m.firedExecutions == nil {
@@ -719,8 +729,13 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 					m.failedExecAttempts[eid]++
 					attempts := m.failedExecAttempts[eid]
 					m.ifdMu.Unlock()
-					fmt.Printf("⚠️ [MarketGateway] 部分決済自動発注失敗 (Symbol: %s, ExecID: %s, Attempt: %d/%d): %v\n",
-						c.Symbol, eid, attempts, maxIFDRetryAttempts, res.Error)
+					slog.Warn("⚠️ [MarketGateway] 部分決済自動発注失敗",
+						slog.String("symbol", c.Symbol),
+						slog.String("execID", eid),
+						slog.Int("attempt", attempts),
+						slog.Int("max_attempts", maxIFDRetryAttempts),
+						slog.Any("error", res.Error),
+					)
 				} else {
 					m.firedExecutions[eid] = true
 					if m.childToParent == nil {
@@ -736,8 +751,10 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 					}
 					m.childClosePositions[res.OrderID] = closePos
 					m.ifdMu.Unlock()
-					fmt.Printf("✅ [MarketGateway] 部分決済自動発注成功 (ID: %s, ExecID: %s)\n",
-						res.OrderID, eid)
+					slog.Info("✅ [MarketGateway] 部分決済自動発注成功",
+						slog.String("orderID", res.OrderID),
+						slog.String("execID", eid),
+					)
 				}
 			}(execChild, ord.ID, execID)
 		}
@@ -890,7 +907,7 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 					select {
 					case ch <- t:
 					default:
-						fmt.Printf("⚠️ [%s] ワーカー過負荷: Tickチャネルがフルのため、このTickを破棄(スキップ)します\n", t.Symbol)
+						slog.Warn("⚠️ ワーカー過負荷: TickチャネルがフルのためTickを破棄します", slog.String("symbol", t.Symbol))
 					}
 				}
 			}
@@ -1086,7 +1103,11 @@ func (m *MarketGateway) RegisterSymbols(ctx context.Context, reqs []market.Resis
 		if err != nil {
 			return fmt.Errorf("銘柄一括登録失敗 (batch %d-%d): %w", i, end, err)
 		}
-		fmt.Printf("✅ 銘柄一括登録完了 (%d/%d): %d銘柄\n", end, len(reqs), len(batch))
+		slog.Info("✅ 銘柄一括登録完了",
+			slog.Int("registered", end),
+			slog.Int("total", len(reqs)),
+			slog.Int("batch_size", len(batch)),
+		)
 
 		// レート制限（秒間上限）を考慮し、複数バッチある場合は少し待機
 		if end < len(reqs) {
