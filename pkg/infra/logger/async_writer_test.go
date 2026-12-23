@@ -158,3 +158,41 @@ func TestAsyncWriter_ConcurrentWriteFlushAndClose(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type blockingWriter struct {
+	blockCh chan struct{}
+}
+
+func (b *blockingWriter) Write(p []byte) (int, error) {
+	<-b.blockCh
+	return len(p), nil
+}
+
+func TestAsyncWriter_NonBlockingDropWhenQueueFull(t *testing.T) {
+	bw := &blockingWriter{blockCh: make(chan struct{})}
+	aw := logger.NewAsyncWriter(bw, 2)
+	defer func() {
+		close(bw.blockCh)
+		_ = aw.Close()
+	}()
+
+	// 64KB以上のデータを書いて bufio.Writer の自動フラッシュを発生させ、下流でブロックさせる
+	bigLine := bytes.Repeat([]byte("a"), 70*1024)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 20; i++ {
+			_, _ = aw.Write(bigLine)
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Write blocked when queue was full")
+	}
+
+	if aw.DroppedCount() == 0 {
+		t.Fatalf("expected non-zero DroppedCount when underlying writer is blocked, got 0")
+	}
+}
