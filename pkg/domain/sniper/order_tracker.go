@@ -187,6 +187,62 @@ func (ot *OrderTracker) FailCancel(sniperID string, orderID string) bool {
 	return false
 }
 
+// MarkOrderCancelSent は指定 orderID（IfDone子注文を含む）の実注文を CANCEL_SENT に遷移させます。
+func (ot *OrderTracker) MarkOrderCancelSent(orderID string, sentAt time.Time) bool {
+	if orderID == "" {
+		return false
+	}
+	for _, orders := range ot.activeOrders {
+		for _, o := range orders {
+			if o == nil {
+				continue
+			}
+			for _, candidate := range []*order.Order{o, o.IfDone} {
+				if candidate == nil {
+					continue
+				}
+				if candidate.ID == orderID || (candidate.LocalID != "" && candidate.LocalID == orderID) {
+					candidate.ToCancelSent()
+					candidate.CancelSentAt = sentAt
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// CancelPendingOrder は未送信（IsPending）の仮注文（IfDone子注文を含む）をローカルで CANCELED/CLOSED に遷移させ、ロックを解放します。
+func (ot *OrderTracker) CancelPendingOrder(orderID string) bool {
+	if orderID == "" {
+		return false
+	}
+	for _, orders := range ot.activeOrders {
+		for _, o := range orders {
+			if o == nil {
+				continue
+			}
+			for _, candidate := range []*order.Order{o, o.IfDone} {
+				if candidate == nil {
+					continue
+				}
+				if candidate.ID == orderID || (candidate.LocalID != "" && candidate.LocalID == orderID) {
+					if !candidate.IsPending() {
+						return false
+					}
+					candidate.ToCanceled()
+					candidate.ToClosed()
+					if ot.positions != nil {
+						ot.positions.UnlockPositions(candidate.ID)
+					}
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (ot *OrderTracker) IsExecutionProcessed(id string) bool {
 	return ot.processedExecutions[id]
 }

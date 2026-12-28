@@ -310,6 +310,16 @@ func (o *PairTradingOperation) ForceExit() {
 	o.nestB.ForceExit()
 }
 
+func (o *PairTradingOperation) MarkOrderCancelSent(orderID string, sentAt time.Time) {
+	o.nestA.MarkOrderCancelSent(orderID, sentAt)
+	o.nestB.MarkOrderCancelSent(orderID, sentAt)
+}
+
+func (o *PairTradingOperation) CancelPendingOrder(orderID string) {
+	o.nestA.CancelPendingOrder(orderID)
+	o.nestB.CancelPendingOrder(orderID)
+}
+
 func (o *PairTradingOperation) OrderlyExit() {
 	o.nestA.OrderlyExit()
 	o.nestB.OrderlyExit()

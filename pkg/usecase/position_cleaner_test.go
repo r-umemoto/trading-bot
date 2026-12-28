@@ -7,6 +7,9 @@ import (
 	"github.com/r-umemoto/trading-bot/pkg/domain/market"
 	"github.com/r-umemoto/trading-bot/pkg/domain/order"
 	"github.com/r-umemoto/trading-bot/pkg/domain/position"
+	"github.com/r-umemoto/trading-bot/pkg/domain/sniper"
+	"github.com/r-umemoto/trading-bot/pkg/domain/sniper/strategy"
+	"github.com/r-umemoto/trading-bot/pkg/domain/symbol"
 )
 
 type mockCleanableTarget struct {
@@ -344,5 +347,40 @@ func TestPositionCleaner_CleanAllPositions_ReturnsErrorWhenPositionsRemain(t *te
 	err := cleaner.CleanAllPositions(context.Background())
 	if err == nil {
 		t.Fatal("expected CleanAllPositions to return an error when unclosed positions remain after retries")
+	}
+}
+
+func TestPositionCleaner_CleanAllPositions_UpdatesRealSniperNestOrderStates(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	s := sniper.NewSniper("s1", sym, sniper.NewInstructionStrategy(), &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := sniper.NewSniperNest("7203", sym, []*sniper.Sniper{s}, nil)
+	op := sniper.NewDefaultOperation("op-7203", nest)
+
+	activeOrd := order.NewOrder("server-ord-1", "7203", order.ACTION_BUY, 2000, 100)
+	activeOrd.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+	nest.AddOrder("s1", activeOrd)
+
+	pendingOrd := order.NewOrder("local-ord-2", "7203", order.ACTION_BUY, 1990, 100)
+	nest.AddOrder("s1", pendingOrd)
+
+	gateway := &mockGateway{}
+	cleaner := NewPositionCleaner([]CleanableTarget{op}, gateway)
+	cleaner.cancelWait = 0
+	cleaner.orderInterval = 0
+
+	if err := cleaner.CleanAllPositions(context.Background()); err != nil {
+		t.Fatalf("CleanAllPositions failed: %v", err)
+	}
+
+	// GetActiveOrders() はクローンを返すが、ドメイン本体の実注文状態が更新されていること
+	byID := make(map[string]*order.Order)
+	for _, o := range op.GetActiveOrders() {
+		byID[o.ID] = o
+	}
+	if o1 := byID["server-ord-1"]; o1 == nil || !o1.IsCancelSent() || o1.CancelSentAt.IsZero() {
+		t.Fatalf("expected server-ord-1 in domain to be CANCEL_SENT with CancelSentAt, got %+v", o1)
+	}
+	if o2 := byID["local-ord-2"]; o2 == nil || !o2.IsCanceled() || o2.InternalState() != order.STATE_CLOSED {
+		t.Fatalf("expected local-ord-2 in domain to be CANCELED/CLOSED, got %+v", o2)
 	}
 }

@@ -17,6 +17,13 @@ type CleanableTarget interface {
 	GetActiveOrders() []*order.Order
 }
 
+// OrderCancelStateUpdater は GetActiveOrders() がクローンを返す実装において、
+// ドメイン本体の実注文状態をスレッドセーフに更新するためのオプションインターフェースです。
+type OrderCancelStateUpdater interface {
+	MarkOrderCancelSent(orderID string, sentAt time.Time)
+	CancelPendingOrder(orderID string)
+}
+
 // PositionCleaner はシステムの起動・強制撤退・終了時に、不要な建玉を強制決済してお掃除するアプリケーションサービスです。
 type PositionCleaner struct {
 	targets          []CleanableTarget
@@ -148,6 +155,7 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 
 	for _, s := range c.targets {
 		s.ForceExit()
+		updater, hasUpdater := s.(OrderCancelStateUpdater)
 		activeOrders := s.GetActiveOrders()
 		symbolCode := s.GetSymbolCode()
 		for _, o := range activeOrders {
@@ -163,8 +171,12 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 					}
 					// 🌟 取引所にまだ送信されていない仮注文は、APIキャンセルを送らずにローカルでCANCELED状態にする
 					if o.IsPending() {
-						o.ToCanceled()
-						o.ToClosed()
+						if hasUpdater {
+							updater.CancelPendingOrder(o.ID)
+						} else {
+							o.ToCanceled()
+							o.ToClosed()
+						}
 						if c.canceledOrderIDs != nil {
 							c.canceledOrderIDs[o.ID] = true
 						}
@@ -176,9 +188,14 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 						fmt.Printf("❌ [%s] キャンセルエラー: %v\n", symbolCode, err)
 					} else {
 						// 🌟 強制的にCANCELEDにBypassするのではなく、通常のドメインルールに従ってToCancelSentに遷移させる。
-						// GetActiveOrders() がクローンを返す場合でも再実行時に重複キャンセルしないようIDを記録する。
-						o.ToCancelSent()
-						o.CancelSentAt = time.Now()
+						// ドメイン本体（OrderTracker）の実注文状態もスレッドセーフに更新する。
+						now := time.Now()
+						if hasUpdater {
+							updater.MarkOrderCancelSent(o.ID, now)
+						} else {
+							o.ToCancelSent()
+							o.CancelSentAt = now
+						}
 						if c.canceledOrderIDs != nil {
 							c.canceledOrderIDs[o.ID] = true
 						}
