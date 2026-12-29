@@ -1210,6 +1210,12 @@ func (s *MarketGateway) syncBoardsAsync(ctx context.Context, reqs []market.Resis
 		}
 		if board != nil {
 			t := s.toTick(*board)
+			// 非同期REST取得中にWS側が先に新しいTickを受信済みなら、古いスナップショットでの巻き戻し（出来高二重計上等）を防ぐ
+			latest := s.dataPool.GetState(req.Symbol).LatestTick
+			if t.TradingVolume < latest.TradingVolume ||
+				(!latest.CurrentPriceTime.IsZero() && !t.CurrentPriceTime.After(latest.CurrentPriceTime)) {
+				continue
+			}
 			s.dataPool.PushTick(t)
 		}
 	}
