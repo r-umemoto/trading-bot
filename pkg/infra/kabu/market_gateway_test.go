@@ -1152,19 +1152,22 @@ func TestIsActiveTSEMarketHours(t *testing.T) {
 		want bool
 	}{
 		{"PreOpen_0859", time.Date(2026, 12, 29, 8, 59, 59, 0, kabuJSTLocation), false},
-		{"OpenBuffer_0901", time.Date(2026, 12, 29, 9, 1, 59, 0, kabuJSTLocation), false},
-		{"MorningStart_0902", time.Date(2026, 12, 29, 9, 2, 0, 0, kabuJSTLocation), true},
+		{"MorningStart_0900", time.Date(2026, 12, 29, 9, 0, 0, 0, kabuJSTLocation), true},
 		{"MorningMid_1030", time.Date(2026, 12, 29, 10, 30, 0, 0, kabuJSTLocation), true},
 		{"MorningEnd_1128", time.Date(2026, 12, 29, 11, 28, 59, 0, kabuJSTLocation), true},
 		{"LunchBuffer_1129", time.Date(2026, 12, 29, 11, 29, 0, 0, kabuJSTLocation), false},
 		{"Lunch_1200", time.Date(2026, 12, 29, 12, 0, 0, 0, kabuJSTLocation), false},
-		{"AfternoonBuffer_1231", time.Date(2026, 12, 29, 12, 31, 59, 0, kabuJSTLocation), false},
-		{"AfternoonStart_1232", time.Date(2026, 12, 29, 12, 32, 0, 0, kabuJSTLocation), true},
+		{"LunchEnd_1229", time.Date(2026, 12, 29, 12, 29, 59, 0, kabuJSTLocation), false},
+		{"AfternoonStart_1230", time.Date(2026, 12, 29, 12, 30, 0, 0, kabuJSTLocation), true},
 		{"AfternoonEnd_1523", time.Date(2026, 12, 29, 15, 23, 59, 0, kabuJSTLocation), true},
 		{"ClosingAuction_1524", time.Date(2026, 12, 29, 15, 24, 0, 0, kabuJSTLocation), false},
 		{"AfterHours_1530", time.Date(2026, 12, 29, 15, 30, 0, 0, kabuJSTLocation), false},
 		{"Saturday_1000", time.Date(2026, 12, 26, 10, 0, 0, 0, kabuJSTLocation), false},
 		{"Sunday_1000", time.Date(2026, 12, 27, 10, 0, 0, 0, kabuJSTLocation), false},
+		{"YearEndHoliday_1231", time.Date(2026, 12, 31, 10, 0, 0, 0, kabuJSTLocation), false},
+		{"NewYearHoliday_0101", time.Date(2027, 1, 1, 10, 0, 0, 0, kabuJSTLocation), false},
+		{"NewYearHoliday_0103", time.Date(2027, 1, 3, 10, 0, 0, 0, kabuJSTLocation), false},
+		{"DaiHakkai_0104", time.Date(2027, 1, 4, 10, 0, 0, 0, kabuJSTLocation), true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1307,6 +1310,187 @@ func TestMarketGateway_ZeroTickWatchdog_DoesNotTriggerOutsideMarketHours(t *test
 	time.Sleep(180 * time.Millisecond)
 	if got := connectCount.Load(); got != 1 {
 		t.Errorf("expected exactly 1 WS connection outside market hours, got %d", got)
+	}
+}
+
+func TestMarketGateway_ZeroTickWatchdog_ReconnectsAfterReceivingTick(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var connectCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		n := connectCount.Add(1)
+		if n == 1 {
+			// 初回接続時に1件だけTickを送り、その後無音化する
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"Symbol":"9984","CurrentPrice":10000.0,"CurrentPriceTime":"2026-12-29T09:10:01+09:00"}`))
+		} else {
+			// 再接続後に復旧Tickを配信する
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"Symbol":"9984","CurrentPrice":10100.0,"CurrentPriceTime":"2026-12-29T09:12:00+09:00"}`))
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	mockClient := &MockKabuClient{}
+	wsURL := strings.Replace(server.URL, "http://", "ws://", 1) + "/websocket"
+	wsClient := api.NewWSClient(wsURL)
+	gateway := NewMarketGateway(nil, wsClient)
+	gateway.client = mockClient
+	gateway.zeroTickTimeout = 80 * time.Millisecond
+	gateway.zeroTickCheckPeriod = 15 * time.Millisecond
+	gateway.reconnectBackoff = 10 * time.Millisecond
+	gateway.boardSyncInterval = 1 * time.Millisecond
+
+	startWall := time.Now()
+	baseMarketTime := time.Date(2026, 12, 29, 9, 10, 0, 0, kabuJSTLocation)
+	gateway.nowFunc = func() time.Time {
+		return baseMarketTime.Add(time.Since(startWall))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := gateway.RegisterSymbols(ctx, []market.ResisterSymbolRequest{
+		{Symbol: "9984", Exchange: order.EXCHANGE_TOSHO},
+	}); err != nil {
+		t.Fatalf("RegisterSymbols failed: %v", err)
+	}
+
+	gateway.startWebSocketLoop(ctx, nil)
+
+	// 1件目のTickを受信
+	select {
+	case tk := <-gateway.tickChannels["9984"]:
+		if tk.Price != 10000.0 {
+			t.Fatalf("expected initial tick price 10000.0, got %f", tk.Price)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timeout waiting for initial tick")
+	}
+
+	// 無音化後にWatchdogが発火して再接続し、2件目のTickを受信できること
+	select {
+	case tk := <-gateway.tickChannels["9984"]:
+		if tk.Price != 10100.0 {
+			t.Fatalf("expected recovered tick price 10100.0, got %f", tk.Price)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for recovered tick after mid-session stall (connects=%d)", connectCount.Load())
+	}
+
+	if connectCount.Load() < 2 {
+		t.Errorf("expected at least 2 WS connections, got %d", connectCount.Load())
+	}
+}
+
+func TestMarketGateway_ZeroTickWatchdog_GracePeriodAfterSlowReconnect(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var connectCount atomic.Int32
+	secondConnected := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		n := connectCount.Add(1)
+		if n == 1 {
+			// 初回はすぐ切断して再接続フローへ誘導する
+			return
+		}
+		if n == 2 {
+			select {
+			case secondConnected <- struct{}{}:
+			default:
+			}
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	// 再接続時の RegisterSymbol が silentTimeout(120ms) より長く(160ms)かかる状況を模擬
+	var regAttempt atomic.Int32
+	mockClient := &MockKabuClient{
+		RegisterSymbolFunc: func(req api.RegisterSymbolRequest) (*api.RegisterSymbolResponse, error) {
+			if regAttempt.Add(1) >= 2 {
+				time.Sleep(160 * time.Millisecond)
+			}
+			return nil, nil
+		},
+	}
+
+	wsURL := strings.Replace(server.URL, "http://", "ws://", 1) + "/websocket"
+	wsClient := api.NewWSClient(wsURL)
+	gateway := NewMarketGateway(nil, wsClient)
+	gateway.client = mockClient
+	gateway.zeroTickTimeout = 120 * time.Millisecond
+	gateway.zeroTickCheckPeriod = 15 * time.Millisecond
+	gateway.reconnectBackoff = 10 * time.Millisecond
+	gateway.boardSyncInterval = 1 * time.Millisecond
+
+	startWall := time.Now()
+	baseMarketTime := time.Date(2026, 12, 29, 9, 10, 0, 0, kabuJSTLocation)
+	gateway.nowFunc = func() time.Time {
+		return baseMarketTime.Add(time.Since(startWall))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := gateway.RegisterSymbols(ctx, []market.ResisterSymbolRequest{
+		{Symbol: "9984", Exchange: order.EXCHANGE_TOSHO},
+	}); err != nil {
+		t.Fatalf("RegisterSymbols failed: %v", err)
+	}
+
+	gateway.startWebSocketLoop(ctx, nil)
+
+	select {
+	case <-secondConnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for second WS connection")
+	}
+
+	// 再接続完了直後（60ms < 120ms）は即切断されず2回目の接続を維持していること
+	time.Sleep(60 * time.Millisecond)
+	if got := connectCount.Load(); got != 2 {
+		t.Errorf("expected newly reconnected WS session to keep full grace period (connects=2), got %d", got)
+	}
+}
+
+func TestMarketGateway_UnregisterSymbolAll_ClearsRegisteredSymbols(t *testing.T) {
+	mockClient := &MockKabuClient{}
+	gateway := NewMarketGateway(nil, nil)
+	gateway.client = mockClient
+
+	ctx := context.Background()
+	if err := gateway.RegisterSymbols(ctx, []market.ResisterSymbolRequest{
+		{Symbol: "9984", Exchange: order.EXCHANGE_TOSHO},
+	}); err != nil {
+		t.Fatalf("RegisterSymbols failed: %v", err)
+	}
+	if !gateway.hasRegisteredSymbols() {
+		t.Fatal("expected hasRegisteredSymbols() == true after RegisterSymbols")
+	}
+
+	if err := gateway.UnregisterSymbolAll(ctx); err != nil {
+		t.Fatalf("UnregisterSymbolAll failed: %v", err)
+	}
+	if gateway.hasRegisteredSymbols() {
+		t.Fatal("expected hasRegisteredSymbols() == false after UnregisterSymbolAll")
 	}
 }
 

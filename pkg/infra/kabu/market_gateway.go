@@ -112,11 +112,13 @@ type MarketGateway struct {
 	dispatcherAfterStop func() bool
 
 	// Zero-tick silent stall watchdog
-	zeroTickTimeout     time.Duration    // ザラ場中に全銘柄でTickが0件続いた際の再接続閾値（デフォルト 90秒）
-	zeroTickCheckPeriod time.Duration    // 無音監視のチェック間隔（デフォルト 15秒）
-	reconnectBackoff    time.Duration    // 再接続の初期バックオフ（デフォルト 1秒）
-	nowFunc             func() time.Time // テスト用時計注入（nil の場合は time.Now）
-	lastTickUnixNano    atomic.Int64     // 最後にTickを受信した時刻 (UnixNano)
+	zeroTickTimeout        time.Duration    // ザラ場中に全銘柄でTickが0件続いた際の再接続閾値（デフォルト 90秒）
+	zeroTickCheckPeriod    time.Duration    // 無音監視のチェック間隔（デフォルト 15秒）
+	reconnectBackoff       time.Duration    // 再接続の初期バックオフ（デフォルト 1秒）
+	boardSyncInterval      time.Duration    // 再接続時のREST /board同期のレート制限間隔（デフォルト 200ms）
+	nowFunc                func() time.Time // テスト用時計注入（nil の場合は time.Now）
+	lastTickUnixNano       atomic.Int64     // 最後にTickを受信した時刻 (UnixNano)
+	wsSessionStartUnixNano atomic.Int64     // 現在のWSセッション開始時刻 (UnixNano、未接続/再接続中は 0)
 }
 
 const (
@@ -125,6 +127,9 @@ const (
 	defaultZeroTickTimeout     = 90 * time.Second
 	defaultZeroTickCheckPeriod = 15 * time.Second
 	defaultReconnectBackoff    = 1 * time.Second
+	defaultBoardSyncInterval   = 200 * time.Millisecond
+	defaultBoardSyncReqTimeout = 3 * time.Second
+	maxZeroTickBackoffShift    = 3 // 最大 2^3 = 8倍（90s -> 180s -> 360s -> 720s）
 )
 
 func (m *MarketGateway) now() time.Time {
@@ -141,16 +146,20 @@ func (m *MarketGateway) hasRegisteredSymbols() bool {
 	return n > 0
 }
 
-// isActiveTSEMarketHours は東証ザラ場中の無音監視対象時間帯（平日 09:02-11:29 / 12:32-15:24 JST）かを判定します。
-// 寄り付き直後・昼休み・クロージングオークション前後の静寂による誤検知を避けるためマージンを設けています。
+// isActiveTSEMarketHours は東証ザラ場中の無音監視対象時間帯（平日 09:00-11:29 / 12:30-15:24 JST）かを判定します。
+// 土日および年末年始の東証固定休場日（12/31〜1/3）、昼休み、クロージングオークション直前以降は除外します。
 func isActiveTSEMarketHours(t time.Time) bool {
 	jst := t.In(kabuJSTLocation)
 	wd := jst.Weekday()
 	if wd == time.Saturday || wd == time.Sunday {
 		return false
 	}
+	month, day := jst.Month(), jst.Day()
+	if (month == time.December && day == 31) || (month == time.January && day <= 3) {
+		return false
+	}
 	hhmm := jst.Hour()*100 + jst.Minute()
-	return (hhmm >= 902 && hhmm < 1129) || (hhmm >= 1232 && hhmm < 1524)
+	return (hhmm >= 900 && hhmm < 1129) || (hhmm >= 1230 && hhmm < 1524)
 }
 
 // SetDataDir は Tick 収録用 CSV の保存ルートディレクトリを設定します（デフォルト: "./data/ticks"）。
@@ -1001,33 +1010,59 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 		defer ticker.Stop()
 
 		var activeSince time.Time
+		var consecutiveTriggers uint
+		var lastObservedTickNano int64
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				now := s.now()
-				if !isActiveTSEMarketHours(now) || !s.hasRegisteredSymbols() {
+				sessionStartNano := s.wsSessionStartUnixNano.Load()
+				// 場外・登録銘柄なし・再接続フロー実行中（WS未接続）は監視をスキップ
+				if !isActiveTSEMarketHours(now) || !s.hasRegisteredSymbols() || sessionStartNano == 0 {
 					activeSince = time.Time{}
 					continue
 				}
+
+				lastNano := s.lastTickUnixNano.Load()
+				if lastNano > lastObservedTickNano {
+					lastObservedTickNano = lastNano
+					consecutiveTriggers = 0
+				}
+
 				if activeSince.IsZero() {
 					activeSince = now
 					continue
 				}
 
+				// 基準時刻は max(監視開始時刻, 現WSセッション開始時刻, 最終Tick時刻)
+				// これにより再接続直後の新セッションには必ず満額の猶予時間を保証する
 				refTime := activeSince
-				if lastNano := s.lastTickUnixNano.Load(); lastNano > 0 {
-					lastTick := time.Unix(0, lastNano)
-					if lastTick.After(refTime) {
+				if sessionStart := time.Unix(0, sessionStartNano); sessionStart.After(refTime) {
+					refTime = sessionStart
+				}
+				if lastNano > 0 {
+					if lastTick := time.Unix(0, lastNano); lastTick.After(refTime) {
 						refTime = lastTick
 					}
 				}
 
-				if silentDur := now.Sub(refTime); silentDur >= silentTimeout {
+				// 連続して無音のまま再接続を繰り返す場合（祝日休場や障害継続時）は監視間隔を段階的に伸長（最大8倍）
+				shift := consecutiveTriggers
+				if shift > maxZeroTickBackoffShift {
+					shift = maxZeroTickBackoffShift
+				}
+				effectiveTimeout := silentTimeout << shift
+
+				if silentDur := now.Sub(refTime); silentDur >= effectiveTimeout {
 					slog.Warn("⚠️ [ZeroTickWatchdog] ザラ場中に全銘柄でTick受信が途絶えたため、WebSocket再接続および銘柄再登録を実行します",
 						slog.Duration("silent_duration", silentDur.Round(time.Second)),
+						slog.Duration("threshold", effectiveTimeout.Round(time.Second)),
+						slog.Uint64("consecutive_triggers", uint64(consecutiveTriggers+1)),
 						slog.Time("reference_time", refTime.In(kabuJSTLocation)))
+					consecutiveTriggers++
 					activeSince = now
 					cancelCurrentWSSession()
 				}
@@ -1042,6 +1077,10 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 		if initialBackoff <= 0 {
 			initialBackoff = defaultReconnectBackoff
 		}
+		boardInterval := s.boardSyncInterval
+		if boardInterval <= 0 {
+			boardInterval = defaultBoardSyncInterval
+		}
 		backoff := initialBackoff
 
 		for {
@@ -1051,6 +1090,7 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 			default:
 			}
 
+			var pendingBoardSync []market.ResisterSymbolRequest
 			if isReconnect {
 				slog.Info("🔄 WebSocket disconnected. Attempting to reconnect...", slog.String("backoff", backoff.String()))
 				select {
@@ -1093,19 +1133,7 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 						continue
 					}
 					slog.Info("✅ Registered symbols re-subscribed.")
-
-					// 3. REST API経由での最新板情報強制取得＆DataPool再同期
-					slog.Info("🔄 Synchronizing DataPool via REST API...")
-					for _, req := range reqs {
-						board, err := s.client.GetBoardForExchangeContext(ctx, req.Symbol, s.toBaseKabuExchageType(req.Exchange))
-						if err != nil {
-							slog.Error("❌ Failed to fetch board via REST for sync", slog.String("symbol", req.Symbol), slog.Any("error", err))
-							continue
-						}
-						t := s.toTick(*board)
-						s.dataPool.PushTick(t)
-						slog.Info("✅ Synchronized DataPool for symbol", slog.String("symbol", req.Symbol))
-					}
+					pendingBoardSync = reqs
 				}
 			}
 
@@ -1117,9 +1145,16 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 			wsSessionMu.Lock()
 			wsSessionCancel = sessionCancel
 			wsSessionMu.Unlock()
+			s.wsSessionStartUnixNano.Store(s.now().UnixNano())
+
+			// 3. WS再接続をブロックせず、情報系APIレート制限（10 req/sec）を超えない間隔で非同期にREST板同期を行う
+			if len(pendingBoardSync) > 0 {
+				go s.syncBoardsAsync(sessionCtx, pendingBoardSync, boardInterval)
+			}
 
 			err := s.wsClient.Listen(sessionCtx, rawCh)
 
+			s.wsSessionStartUnixNano.Store(0)
 			wsSessionMu.Lock()
 			wsSessionCancel = nil
 			wsSessionMu.Unlock()
@@ -1130,14 +1165,14 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 					// 親contextが終了した場合はループを抜ける
 					return
 				}
-				if errors.Is(err, context.Canceled) {
-					// ウォッチドッグ等による明示的なセッションリセット時はバックオフを初期化して速やかに再接続する
+				// 直前のセッションで1件でもTickを受信できていればバックオフを初期化する
+				// （連続して無音のまま再接続を繰り返す場合はバックオフを維持して過剰リトライを防止）
+				if s.lastTickUnixNano.Load() > sessionStartTickNano {
 					backoff = initialBackoff
+				}
+				if errors.Is(err, context.Canceled) {
 					slog.Warn("🔄 WebSocket session canceled for forced reconnect")
 				} else {
-					if s.lastTickUnixNano.Load() > sessionStartTickNano {
-						backoff = initialBackoff
-					}
 					slog.Error("❌ WebSocket Listen returned error", slog.Any("error", err))
 				}
 			} else {
@@ -1146,6 +1181,39 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 			}
 		}
 	}()
+}
+
+// syncBoardsAsync は再接続後に情報系APIレート制限（10 req/sec）を守りつつ、
+// WebSocket受信をブロックせずに DataPool を REST /board で補完同期します。
+func (s *MarketGateway) syncBoardsAsync(ctx context.Context, reqs []market.ResisterSymbolRequest, interval time.Duration) {
+	slog.Info("🔄 Synchronizing DataPool via REST API (async, rate-limited)...", slog.Int("count", len(reqs)))
+	for i, req := range reqs {
+		if i > 0 && interval > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(interval):
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, defaultBoardSyncReqTimeout)
+		board, err := s.client.GetBoardForExchangeContext(reqCtx, req.Symbol, s.toBaseKabuExchageType(req.Exchange))
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("⚠️ Failed to fetch board via REST for sync", slog.String("symbol", req.Symbol), slog.Any("error", err))
+			continue
+		}
+		if board != nil {
+			t := s.toTick(*board)
+			s.dataPool.PushTick(t)
+		}
+	}
+	slog.Info("✅ Completed async DataPool sync via REST API", slog.Int("count", len(reqs)))
 }
 
 func (s *MarketGateway) toTick(msg api.BoardResponse) tick.Tick {
@@ -1292,6 +1360,9 @@ func (m *MarketGateway) UnregisterSymbolAll(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("銘柄登録全解除失敗: %w", err)
 	}
+	m.regMu.Lock()
+	clear(m.registeredSymbols)
+	m.regMu.Unlock()
 	return nil
 }
 
