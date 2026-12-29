@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/r-umemoto/trading-bot/pkg/domain/market"
@@ -109,12 +110,48 @@ type MarketGateway struct {
 	dispatcherMu        sync.Mutex
 	dispatcherCancel    context.CancelFunc
 	dispatcherAfterStop func() bool
+
+	// Zero-tick silent stall watchdog
+	zeroTickTimeout     time.Duration    // ザラ場中に全銘柄でTickが0件続いた際の再接続閾値（デフォルト 90秒）
+	zeroTickCheckPeriod time.Duration    // 無音監視のチェック間隔（デフォルト 15秒）
+	reconnectBackoff    time.Duration    // 再接続の初期バックオフ（デフォルト 1秒）
+	nowFunc             func() time.Time // テスト用時計注入（nil の場合は time.Now）
+	lastTickUnixNano    atomic.Int64     // 最後にTickを受信した時刻 (UnixNano)
 }
 
 const (
-	maxIFDRetryAttempts      = 5
-	defaultIFDChildRetainTTL = 30 * time.Second
+	maxIFDRetryAttempts        = 5
+	defaultIFDChildRetainTTL   = 30 * time.Second
+	defaultZeroTickTimeout     = 90 * time.Second
+	defaultZeroTickCheckPeriod = 15 * time.Second
+	defaultReconnectBackoff    = 1 * time.Second
 )
+
+func (m *MarketGateway) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
+}
+
+func (m *MarketGateway) hasRegisteredSymbols() bool {
+	m.regMu.RLock()
+	n := len(m.registeredSymbols)
+	m.regMu.RUnlock()
+	return n > 0
+}
+
+// isActiveTSEMarketHours は東証ザラ場中の無音監視対象時間帯（平日 09:02-11:29 / 12:32-15:24 JST）かを判定します。
+// 寄り付き直後・昼休み・クロージングオークション前後の静寂による誤検知を避けるためマージンを設けています。
+func isActiveTSEMarketHours(t time.Time) bool {
+	jst := t.In(kabuJSTLocation)
+	wd := jst.Weekday()
+	if wd == time.Saturday || wd == time.Sunday {
+		return false
+	}
+	hhmm := jst.Hour()*100 + jst.Minute()
+	return (hhmm >= 902 && hhmm < 1129) || (hhmm >= 1232 && hhmm < 1524)
+}
 
 // SetDataDir は Tick 収録用 CSV の保存ルートディレクトリを設定します（デフォルト: "./data/ticks"）。
 func (m *MarketGateway) SetDataDir(dir string) {
@@ -902,6 +939,17 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 	// 寄り付き直後などのバースト受信時に PushTick 処理がソケット読み取りをブロックしないようバッファを持たせる
 	rawCh := make(chan api.PushMessage, 4096)
 
+	var wsSessionMu sync.Mutex
+	var wsSessionCancel context.CancelFunc
+	cancelCurrentWSSession := func() {
+		wsSessionMu.Lock()
+		cancelFn := wsSessionCancel
+		wsSessionMu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
+	}
+
 	// 🔄 変換層（アダプター処理）
 	go func() {
 		defer func() {
@@ -914,6 +962,7 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 			case <-ctx.Done():
 				return
 			case msg := <-rawCh:
+				s.lastTickUnixNano.Store(s.now().UnixNano())
 				t := s.toTick(api.BoardResponse(msg))
 				if logger != nil {
 					logger.Log(t)
@@ -937,10 +986,63 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 		}
 	}()
 
+	// 🛡️ ザラ場中のサイレント無音検知ウォッチドッグ（WebSocket接続は維持されたままPUSHが途絶えた場合の自動復旧）
+	go func() {
+		silentTimeout := s.zeroTickTimeout
+		if silentTimeout <= 0 {
+			silentTimeout = defaultZeroTickTimeout
+		}
+		checkPeriod := s.zeroTickCheckPeriod
+		if checkPeriod <= 0 {
+			checkPeriod = defaultZeroTickCheckPeriod
+		}
+
+		ticker := time.NewTicker(checkPeriod)
+		defer ticker.Stop()
+
+		var activeSince time.Time
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				now := s.now()
+				if !isActiveTSEMarketHours(now) || !s.hasRegisteredSymbols() {
+					activeSince = time.Time{}
+					continue
+				}
+				if activeSince.IsZero() {
+					activeSince = now
+					continue
+				}
+
+				refTime := activeSince
+				if lastNano := s.lastTickUnixNano.Load(); lastNano > 0 {
+					lastTick := time.Unix(0, lastNano)
+					if lastTick.After(refTime) {
+						refTime = lastTick
+					}
+				}
+
+				if silentDur := now.Sub(refTime); silentDur >= silentTimeout {
+					slog.Warn("⚠️ [ZeroTickWatchdog] ザラ場中に全銘柄でTick受信が途絶えたため、WebSocket再接続および銘柄再登録を実行します",
+						slog.Duration("silent_duration", silentDur.Round(time.Second)),
+						slog.Time("reference_time", refTime.In(kabuJSTLocation)))
+					activeSince = now
+					cancelCurrentWSSession()
+				}
+			}
+		}
+	}()
+
 	// 🔄 WebSocketの切断監視＆再接続ループ
 	go func() {
 		isReconnect := false
-		backoff := 1 * time.Second
+		initialBackoff := s.reconnectBackoff
+		if initialBackoff <= 0 {
+			initialBackoff = defaultReconnectBackoff
+		}
+		backoff := initialBackoff
 
 		for {
 			select {
@@ -980,6 +1082,11 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 				s.regMu.RUnlock()
 
 				if len(reqs) > 0 {
+					// kabuステーション側のPUSH購読状態をクリーンにリセットするため全解除を試行（失敗しても再登録は継続）
+					if _, err := s.client.UnregisterSymbolAllContext(ctx); err != nil {
+						slog.Warn("⚠️ Reconnect前の銘柄全解除に失敗しましたが再登録を続行します", slog.Any("error", err))
+					}
+
 					slog.Info("🔄 Re-registering symbols...", slog.Int("count", len(reqs)))
 					if err := s.RegisterSymbols(ctx, reqs); err != nil {
 						slog.Error("❌ Failed to re-register symbols", slog.Any("error", err))
@@ -1004,16 +1111,38 @@ func (s *MarketGateway) startWebSocketLoop(ctx context.Context, logger *storage.
 
 			// 初回の接続または再接続の実行
 			isReconnect = true
-			err := s.wsClient.Listen(ctx, rawCh)
+			sessionStartTickNano := s.lastTickUnixNano.Load()
+
+			sessionCtx, sessionCancel := context.WithCancel(ctx)
+			wsSessionMu.Lock()
+			wsSessionCancel = sessionCancel
+			wsSessionMu.Unlock()
+
+			err := s.wsClient.Listen(sessionCtx, rawCh)
+
+			wsSessionMu.Lock()
+			wsSessionCancel = nil
+			wsSessionMu.Unlock()
+			sessionCancel()
+
 			if err != nil {
 				if ctx.Err() != nil {
-					// contextが終了した場合はループを抜ける
+					// 親contextが終了した場合はループを抜ける
 					return
 				}
-				slog.Error("❌ WebSocket Listen returned error", slog.Any("error", err))
+				if errors.Is(err, context.Canceled) {
+					// ウォッチドッグ等による明示的なセッションリセット時はバックオフを初期化して速やかに再接続する
+					backoff = initialBackoff
+					slog.Warn("🔄 WebSocket session canceled for forced reconnect")
+				} else {
+					if s.lastTickUnixNano.Load() > sessionStartTickNano {
+						backoff = initialBackoff
+					}
+					slog.Error("❌ WebSocket Listen returned error", slog.Any("error", err))
+				}
 			} else {
 				// 正常にListenが終了した場合（contextキャンセル等を除き通常はエラーで戻るはずだが）バックオフをリセット
-				backoff = 1 * time.Second
+				backoff = initialBackoff
 			}
 		}
 	}()
