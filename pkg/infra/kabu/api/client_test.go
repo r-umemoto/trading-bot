@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/r-umemoto/trading-bot/pkg/infra/kabu/api"
 )
@@ -429,4 +430,124 @@ func errAs(err error, target interface{}) bool {
 		}
 	}
 	return false
+}
+
+func TestKabuClient_AutoRefreshTokenOn401(t *testing.T) {
+	var tokenCalls atomic.Int32
+	var receivedSymbol atomic.Value
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			tokenCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(api.TokenResponse{
+				ResultCode: 0,
+				Token:      "fresh-token",
+			})
+			return
+		}
+		if r.Header.Get("X-API-KEY") != "fresh-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"Code":    4001009,
+				"Message": "Unauthorized",
+			})
+			return
+		}
+		switch r.URL.Path {
+		case "/orders":
+			_ = json.NewEncoder(w).Encode([]api.Order{{ID: "ord-after-refresh", Symbol: "7203"}})
+		case "/sendorder":
+			var req api.OrderRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			receivedSymbol.Store(req.Symbol)
+			_ = json.NewEncoder(w).Encode(api.OrderResponse{Result: 0, OrderId: "ord-post-refresh"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := api.NewKabuClient(api.Config{APIURL: server.URL, Password: "secret"})
+	client.Token = "expired-token"
+
+	// 1. POST (ボディあり) で 401 -> トークン自動再取得してボディ含めリトライ成功すること
+	resp, err := client.SendOrder(api.OrderRequest{Symbol: "7203", Qty: 100})
+	if err != nil {
+		t.Fatalf("expected SendOrder to succeed after 401 auto-refresh, got: %v", err)
+	}
+	if resp.OrderId != "ord-post-refresh" {
+		t.Errorf("expected OrderId 'ord-post-refresh', got %q", resp.OrderId)
+	}
+	if got, _ := receivedSymbol.Load().(string); got != "7203" {
+		t.Errorf("expected retried POST body symbol '7203', got %q", got)
+	}
+	if tokenCalls.Load() != 1 {
+		t.Errorf("expected exactly 1 /token call, got %d", tokenCalls.Load())
+	}
+
+	// 2. 更新済みトークンで後続の GET もそのまま成功すること
+	ords, err := client.GetOrders()
+	if err != nil {
+		t.Fatalf("expected GetOrders to succeed with refreshed token, got: %v", err)
+	}
+	if len(ords) != 1 || ords[0].ID != "ord-after-refresh" {
+		t.Errorf("unexpected orders: %+v", ords)
+	}
+}
+
+func TestKabuClient_AutoRefreshTokenOn401_SingleFlightAndCooldown(t *testing.T) {
+	var tokenCalls atomic.Int32
+	var rejectAll atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			time.Sleep(20 * time.Millisecond)
+			n := tokenCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(api.TokenResponse{
+				ResultCode: 0,
+				Token:      fmt.Sprintf("new-token-%d", n),
+			})
+			return
+		}
+		if rejectAll.Load() || r.Header.Get("X-API-KEY") == "stale-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"Code": 4001009, "Message": "Unauthorized"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]api.Order{})
+	}))
+	defer server.Close()
+
+	client := api.NewKabuClient(api.Config{APIURL: server.URL, Password: "secret"})
+	client.TokenRefreshCooldown = 500 * time.Millisecond
+	client.Token = "stale-token"
+
+	// 複数ゴルーチンが同時に 401 を受けても /token は 1 回だけ呼ばれること
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := client.GetOrders(); err != nil {
+				t.Errorf("GetOrders failed under concurrent 401 refresh: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := tokenCalls.Load(); got != 1 {
+		t.Fatalf("expected single-flight /token call count 1, got %d", got)
+	}
+
+	// クールダウン期間内に再び 401 が返っても /token を連打しないこと
+	rejectAll.Store(true)
+	_, err := client.GetOrders()
+	if err == nil {
+		t.Fatal("expected 401 error during cooldown")
+	}
+	if got := tokenCalls.Load(); got != 1 {
+		t.Fatalf("expected /token not to be called again during cooldown, got %d", got)
+	}
 }
