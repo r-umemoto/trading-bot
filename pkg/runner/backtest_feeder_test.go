@@ -135,3 +135,33 @@ func TestRunCustomCSVFeeder_BoardLevels_NewAndLegacyCSV(t *testing.T) {
 		t.Fatalf("unexpected legacy-format BuyBoard (expected deduped): %+v", tLegacy.BuyBoard)
 	}
 }
+
+func TestRunCustomCSVFeeder_ClosesChannelOnErrorAndSkipsShortRows(t *testing.T) {
+	// 1. 存在しないファイルでエラー終了しても tickChan が必ずクローズされデッドロックしないこと
+	chMissing := make(chan tick.Tick, 1)
+	if err := runCustomCSVFeeder(filepath.Join(t.TempDir(), "missing.csv"), chMissing); err == nil {
+		t.Fatal("expected error for missing CSV")
+	}
+	if _, ok := <-chMissing; ok {
+		t.Fatal("expected tickChan to be closed on open error")
+	}
+
+	// 2. 列数不足の行があってもパニックせずスキップして正常行を読み込めること
+	csvPath := filepath.Join(t.TempDir(), "all_20261208.csv")
+	content := "Time,Symbol,Price,TradingVolume,VWAP,BestAskPrice,BestAskQty,BestBidPrice,BestBidQty,CurrentPriceStatus\n" +
+		"09:00:01.000,7203,2000,1000,2000,2001,100,2000,200,1\n"
+	if err := os.WriteFile(csvPath, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	chOK := make(chan tick.Tick, 5)
+	if err := runCustomCSVFeeder(csvPath, chOK); err != nil {
+		t.Fatalf("runCustomCSVFeeder failed: %v", err)
+	}
+	count := 0
+	for range chOK {
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 tick, got %d", count)
+	}
+}

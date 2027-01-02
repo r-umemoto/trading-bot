@@ -142,35 +142,75 @@ func (g *SyncBacktestGateway) Listen(ctx context.Context) (*market.MarketChannel
 	}, nil
 }
 
+// backtestRejectError は本番の KabuAPIError と同様に order.RejectError を実装する確定拒絶エラーです。
+type backtestRejectError struct {
+	msg             string
+	positionMissing bool
+}
+
+func (e *backtestRejectError) Error() string           { return e.msg }
+func (e *backtestRejectError) IsRejected() bool        { return true }
+func (e *backtestRejectError) IsPositionMissing() bool { return e.positionMissing }
+
 func (g *SyncBacktestGateway) DataPool() tick.DataPool {
 	return g.dataPool
 }
 
 func (g *SyncBacktestGateway) SendOrder(ctx context.Context, input order.SendOrderInput) (*order.Order, error) {
-	ord := input.Order
+	if input.Order == nil {
+		return nil, fmt.Errorf("order is nil")
+	}
+	// 呼び出し元の *order.Order ポインタを直接書き換えないようディープコピーする
+	ord := input.Order.Clone()
 
 	// 信用返済または決済順序が指定されている場合は返済注文と判定
 	isExit := ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT ||
 		(ord.Request != nil && (ord.Request.ClosePositionOrder != order.CLOSE_POSITION_ORDER_NONE ||
-		len(ord.Request.ClosePositions) > 0))
+			len(ord.Request.ClosePositions) > 0))
 
 	if isExit {
-		// 返済注文の場合：口座に反対の建玉が存在するか検証
+		// 返済注文の場合：口座に未拘束（CloseableQty）の反対建玉が十分存在するか検証
 		targetAction := order.ACTION_BUY
 		if ord.Action == order.ACTION_BUY {
 			targetAction = order.ACTION_SELL
 		}
 
 		var availableQty float64
-		for _, p := range g.positions[ord.Symbol] {
+		for i := range g.positions[ord.Symbol] {
+			p := &g.positions[ord.Symbol][i]
 			if p.Action == targetAction {
-				availableQty += p.LeavesQty
+				availableQty += p.CloseableQty()
 			}
 		}
 
 		if availableQty < ord.OrderQty {
-			// 建玉不足エラー
-			return nil, fmt.Errorf("カブコムAPI発注失敗: 発注失敗: APIエラー (Status: 400): {\"Code\":1009001,\"Message\":\"建玉が選択されていません。\"}")
+			// 建玉不足・全量拘束エラー
+			return nil, &backtestRejectError{
+				msg:             "カブコムAPI発注失敗: 発注失敗: APIエラー (Status: 400): {\"Code\":1009001,\"Message\":\"建玉が選択されていません。\"}",
+				positionMissing: false,
+			}
+		}
+
+		// 本番同様に返済注文分の建玉数量を HoldQty として拘束する
+		remainingToHold := ord.OrderQty
+		for i := range g.positions[ord.Symbol] {
+			if remainingToHold <= 0 {
+				break
+			}
+			p := &g.positions[ord.Symbol][i]
+			if p.Action != targetAction {
+				continue
+			}
+			closeable := p.CloseableQty()
+			if closeable <= 0 {
+				continue
+			}
+			hold := closeable
+			if hold > remainingToHold {
+				hold = remainingToHold
+			}
+			p.HoldQty += hold
+			remainingToHold -= hold
 		}
 	} else {
 		// 新規注文の場合：デイトレ両建て規制をシミュレート
@@ -189,7 +229,10 @@ func (g *SyncBacktestGateway) SendOrder(ctx context.Context, input order.SendOrd
 
 		if oppositeQty > 0 {
 			// 両建て規制エラー
-			return nil, fmt.Errorf("カブコムAPI発注失敗: 発注失敗: APIエラー (Status: 400): {\"Code\":1009001,\"Message\":\"建玉が選択されていません。\"}")
+			return nil, &backtestRejectError{
+				msg:             "カブコムAPI発注失敗: 発注失敗: APIエラー (Status: 400): {\"Code\":1009001,\"Message\":\"建玉が選択されていません。\"}",
+				positionMissing: false,
+			}
 		}
 	}
 
@@ -236,8 +279,41 @@ func (g *SyncBacktestGateway) CancelOrder(ctx context.Context, orderID string) e
 		ord.BypassTransition(order.ORDER_STATUS_CANCEL_SENT, order.STATE_CANCELING)
 	} else {
 		ord.BypassTransition(order.ORDER_STATUS_CANCELED, order.STATE_CLOSED)
+		g.releaseExitHold(ord)
 	}
 	return nil
+}
+
+func (g *SyncBacktestGateway) releaseExitHold(ord *order.Order) {
+	if ord == nil {
+		return
+	}
+	isExit := ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT ||
+		(ord.Request != nil && (ord.Request.ClosePositionOrder != order.CLOSE_POSITION_ORDER_NONE ||
+			len(ord.Request.ClosePositions) > 0))
+	if !isExit {
+		return
+	}
+	targetAction := order.ACTION_BUY
+	if ord.Action == order.ACTION_BUY {
+		targetAction = order.ACTION_SELL
+	}
+	remaining := ord.OrderQty
+	for i := range g.positions[ord.Symbol] {
+		if remaining <= 0 {
+			break
+		}
+		p := &g.positions[ord.Symbol][i]
+		if p.Action != targetAction || p.HoldQty <= 0 {
+			continue
+		}
+		rel := p.HoldQty
+		if rel > remaining {
+			rel = remaining
+		}
+		p.HoldQty -= rel
+		remaining -= rel
+	}
 }
 
 func (g *SyncBacktestGateway) GetOrders(ctx context.Context) (order.Orders, error) {
@@ -321,6 +397,7 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 		if g.cancelRequested[id] {
 			if cancelTime, ok := g.cancelActiveAt[id]; !ok || !g.currentTime.Before(cancelTime) {
 				ord.BypassTransition(order.ORDER_STATUS_CANCELED, order.STATE_CLOSED)
+				g.releaseExitHold(ord)
 				hasCompleted = true
 				if g.simulateCancelSilent != nil && g.simulateCancelSilent[id] {
 					// 障害注入: キャンセル成功をサイレント化（イベント通知を遮断）
@@ -460,6 +537,10 @@ func (g *SyncBacktestGateway) executeAll(id string, price float64) {
 			if p.Action == targetAction && remainingToClose > 0 {
 				if p.LeavesQty > remainingToClose {
 					p.LeavesQty -= remainingToClose
+					p.HoldQty -= remainingToClose
+					if p.HoldQty < 0 {
+						p.HoldQty = 0
+					}
 					remainingToClose = 0
 					updatedPositions = append(updatedPositions, p)
 				} else {
@@ -471,12 +552,12 @@ func (g *SyncBacktestGateway) executeAll(id string, price float64) {
 		}
 		g.positions[ord.Symbol] = updatedPositions
 	} else {
-		// 新規建て：建玉を増やす
+		// 新規建て：建玉を増やす（本番 kabuステーション と同じく約定IDと建玉 ExecutionID を一致させる）
 		if g.positions == nil {
 			g.positions = make(map[string][]position.Position)
 		}
 		newPos := position.Position{
-			ExecutionID: fmt.Sprintf("pos_%s", id),
+			ExecutionID: exec.ID,
 			Symbol:      ord.Symbol,
 			Exchange:    order.EXCHANGE_TOSHO,
 			Action:      ord.Action,
@@ -490,10 +571,24 @@ func (g *SyncBacktestGateway) executeAll(id string, price float64) {
 
 	// 🌟 IFD自動発火ロジック (ゲートウェイ側での自動実行)
 	if ord.IfDone != nil {
-		ord.IfDone.ParentOrderID = ord.ID
-		fmt.Printf("⚡ [Backtest] IFD発動: 親注文(%s)約定 -> 子注文(%s)を即時発射します\n", ord.ID, ord.IfDone.Action)
+		child := ord.IfDone.Clone()
+		child.ParentOrderID = ord.ID
+		child.CashMargin = order.CASH_MARGIN_MARGIN_EXIT
+		if child.Request == nil {
+			child.Request = &order.OrderRequest{
+				Exchange:        order.EXCHANGE_TOSHO,
+				SecurityType:    order.SECURITY_TYPE_STOCK,
+				MarginTradeType: order.TRADE_TYPE_GENERAL_DAY,
+				AccountType:     order.ACCOUNT_SPECIAL,
+			}
+		}
+		child.Request.ClosePositions = []order.ClosePosition{
+			{HoldID: exec.ID, Qty: ord.OrderQty},
+		}
+		child.Request.ClosePositionOrder = order.CLOSE_POSITION_ORDER_NONE
+		fmt.Printf("⚡ [Backtest] IFD発動: 親注文(%s)約定 -> 子注文(%s)を即時発射します\n", ord.ID, child.Action)
 		_, _ = g.SendOrder(context.Background(), order.SendOrderInput{
-			Order: ord.IfDone,
+			Order: child,
 		})
 	}
 }

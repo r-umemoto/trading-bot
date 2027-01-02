@@ -241,7 +241,16 @@ func RunBacktest() error {
 						b.Order.Symbol, b.Order.Action, b.Order.OrderQty, b.Order.OrderPrice, b.Order.CashMargin, b.Order.Reason)
 					updatedOrder, err := gateway.SendOrder(context.Background(), order.SendOrderInput{Order: b.Order, SniperID: act.SniperID})
 					if err != nil {
-						op.FailSendingOrder(act.SniperID, b.Order)
+						if errors.Is(err, order.ErrDispatchQueueBypass) || errors.Is(err, order.ErrOrderSkipped) {
+							op.DestroySendingOrder(act.SniperID, b.Order)
+						} else {
+							var rejectErr order.RejectError
+							if errors.As(err, &rejectErr) && rejectErr.IsRejected() {
+								op.HandleOrderRejection(act.SniperID, b.Order, err)
+							} else {
+								op.FailSendingOrder(act.SniperID, b.Order)
+							}
+						}
 					} else {
 						op.UpdateOrderID(act.SniperID, b.Order, updatedOrder.ID)
 					}
@@ -432,6 +441,9 @@ func inferPriceRangeGroupsFromCSV(csvPath string, enabledAssets map[string]portf
 }
 
 func runCustomCSVFeeder(csvPath string, tickChan chan<- tick.Tick) error {
+	// エラー終了時も含め必ずチャネルを閉じ、受信ループ（for tick := range csvTickChan）の永久デッドロックを防ぐ
+	defer close(tickChan)
+
 	// 🌟 CSVファイル名から日付 (YYYYMMDD) を抽出。デフォルトは実行当日のJST日付
 	baseDate := time.Now().In(jstLocation)
 	baseName := filepath.Base(csvPath)
@@ -498,6 +510,9 @@ func runCustomCSVFeeder(csvPath string, tickChan chan<- tick.Tick) error {
 		}
 		if err != nil {
 			return err
+		}
+		if len(record) < 9 {
+			continue
 		}
 
 		parsedTime, _ := time.Parse("15:04:05.000", record[0])
@@ -598,7 +613,6 @@ func runCustomCSVFeeder(csvPath string, tickChan chan<- tick.Tick) error {
 		tickChan <- t
 	}
 
-	close(tickChan)
 	return nil
 }
 

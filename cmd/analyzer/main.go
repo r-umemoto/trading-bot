@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,7 +20,7 @@ type LogEntry struct {
 	ExitReason  string    `json:"exit_reason"`
 	Pnl         float64   `json:"pnl"`
 	HoldTimeSec float64   `json:"hold_time_sec"`
-	QueueTimeMs int64     `json:"queue_time_ms"`
+	QueueTimeMs *int64    `json:"queue_time_ms"`
 	EntryTime   time.Time `json:"entry_time"`
 	ExitTime    time.Time `json:"exit_time"`
 }
@@ -62,15 +63,18 @@ func main() {
 		filesToProcess = append(filesToProcess, *logFile)
 	}
 	if *logDir != "" {
-		entries, err := os.ReadDir(*logDir)
-		if err != nil {
-			fmt.Printf("ディレクトリの読み込みに失敗しました: %v\n", err)
-			return
-		}
-		for _, e := range entries {
-			if !e.IsDir() && filepath.Ext(e.Name()) == ".jsonl" {
-				filesToProcess = append(filesToProcess, filepath.Join(*logDir, e.Name()))
+		err := filepath.WalkDir(*logDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
 			}
+			if !d.IsDir() && filepath.Ext(d.Name()) == ".jsonl" {
+				filesToProcess = append(filesToProcess, path)
+			}
+			return nil
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ディレクトリの読み込みに失敗しました: %v\n", err)
+			os.Exit(1)
 		}
 	}
 
@@ -212,7 +216,8 @@ func processFile(path string, symbolStats map[string]*SymbolStat, queueStats map
 			if entry.Pnl > 0 {
 				s.WinCount++
 			}
-			s.PnlDist[entry.Pnl]++
+			roundedPnl := math.Round(entry.Pnl*10) / 10
+			s.PnlDist[roundedPnl]++
 
 			// 時間帯別統計 (EntryTimeを使用)
 			if !entry.EntryTime.IsZero() {
@@ -256,20 +261,21 @@ func processFile(path string, symbolStats map[string]*SymbolStat, queueStats map
 
 		case "FILLED":
 			stratKey := entry.Symbol + " [" + entry.Sniper + "]"
-			if entry.QueueTimeMs == 0 {
+			if entry.QueueTimeMs == nil || *entry.QueueTimeMs < 0 {
 				continue
 			}
+			qt := *entry.QueueTimeMs
 			if _, ok := queueStats[stratKey]; !ok {
 				queueStats[stratKey] = &QueueStat{Min: math.MaxInt64, Max: 0}
 			}
 			q := queueStats[stratKey]
 			q.Count++
-			q.TimeSum += entry.QueueTimeMs
-			if entry.QueueTimeMs < q.Min {
-				q.Min = entry.QueueTimeMs
+			q.TimeSum += qt
+			if qt < q.Min {
+				q.Min = qt
 			}
-			if entry.QueueTimeMs > q.Max {
-				q.Max = entry.QueueTimeMs
+			if qt > q.Max {
+				q.Max = qt
 			}
 		}
 	}
