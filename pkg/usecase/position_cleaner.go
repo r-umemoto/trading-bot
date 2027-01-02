@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -22,6 +23,27 @@ type CleanableTarget interface {
 type OrderCancelStateUpdater interface {
 	MarkOrderCancelSent(orderID string, sentAt time.Time)
 	CancelPendingOrder(orderID string)
+}
+
+// ForceExitOrderTracker は強制撤退（15:23 / シャットダウン）による返済注文を
+// ドメイン正規ルート（SniperNest / OrderTracker / PerformanceTracker）に登録して
+// 約定・実現損益・勝敗数・POSITION_CLOSED ログを欠落なく計上するためのオプションインターフェースです。
+type ForceExitOrderTracker interface {
+	PrepareForceExitOrder(pos position.Position, qty float64) (string, *order.Order)
+	UpdateOrderID(sniperID string, ord *order.Order, newID string)
+	FailSendingOrder(sniperID string, ord *order.Order)
+	DestroySendingOrder(sniperID string, ord *order.Order)
+	HandleOrderRejection(sniperID string, ord *order.Order, err error)
+	UpdateOrders(report order.Orders)
+}
+
+type multiSymbolTarget interface {
+	GetSymbolCodes() []string
+}
+
+// IFDEmulationDisabler は強制撤退開始時にゲートウェイ側の IFD 子注文自動発火を停止するためのオプションインターフェースです。
+type IFDEmulationDisabler interface {
+	DisableIFDEmulation()
 }
 
 // PositionCleaner はシステムの起動・強制撤退・終了時に、不要な建玉を強制決済してお掃除するアプリケーションサービスです。
@@ -153,24 +175,44 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 
 	fmt.Println("\n🚨 全スナイパーに緊急撤退命令を出します...")
 
+	// 強制撤退突入と同時にゲートウェイ側の IFD 子注文自動発火を停止し、
+	// 撤退中の親約定による利確指値子注文の遅発発火・建玉拘束デッドロックを防止する。
+	if disabler, ok := c.marketGateway.(IFDEmulationDisabler); ok {
+		disabler.DisableIFDEmulation()
+	}
+
 	for _, s := range c.targets {
 		s.ForceExit()
 		updater, hasUpdater := s.(OrderCancelStateUpdater)
 		activeOrders := s.GetActiveOrders()
 		symbolCode := s.GetSymbolCode()
-		for _, o := range activeOrders {
-			// エントリーと決済の両方の注文をチェックしてキャンセル
-			ordersToCancel := []*order.Order{o}
-			if o.IfDone != nil {
-				ordersToCancel = append(ordersToCancel, o.IfDone)
+		for _, rootOrd := range activeOrders {
+			if rootOrd == nil {
+				continue
 			}
-			for _, o := range ordersToCancel {
+			type cancelCandidate struct {
+				ord          *order.Order
+				isChildIfDone bool
+			}
+			ordersToCancel := []cancelCandidate{{ord: rootOrd, isChildIfDone: false}}
+			if rootOrd.IfDone != nil {
+				ordersToCancel = append(ordersToCancel, cancelCandidate{ord: rootOrd.IfDone, isChildIfDone: true})
+			}
+			for _, item := range ordersToCancel {
+				o := item.ord
 				if o != nil && !o.IsCompleted() && !o.IsCancelSent() {
 					if c.canceledOrderIDs != nil && c.canceledOrderIDs[o.ID] {
 						continue
 					}
-					// 🌟 取引所にまだ送信されていない仮注文は、APIキャンセルを送らずにローカルでCANCELED状態にする
+					// 🌟 取引所に未到達の仮注文（IsPending）の場合も、親注文は OrderDispatcher の送信待ちキューに
+					// 滞留している可能性があるため、必ず CancelOrder を呼んでキューから除去し撤退後の新規発注漏洩を防ぐ。
+					// （未発火の IfDone テンプレート子注文はディスパッチャ未投入のためローカルのみキャンセルする）
 					if o.IsPending() {
+						if !item.isChildIfDone && o.ID != "" {
+							if err := c.marketGateway.CancelOrder(ctx, o.ID); err != nil && !errors.Is(err, order.ErrDispatchQueueBypass) {
+								fmt.Printf("⚠️ [%s] 送信前キュー注文(ID: %s)の取消エラー: %v\n", symbolCode, o.ID, err)
+							}
+						}
 						if hasUpdater {
 							updater.CancelPendingOrder(o.ID)
 						} else {
@@ -213,12 +255,24 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 		return err
 	}
 
+	sentForceExitOrderIDs := make(map[string]bool)
+
+	// In-Flight だった local- 注文が取引所で受付完了していた場合や遅発の未完了注文を
+	// 取引所ベースで回収・キャンセルする。
+	if err := c.cancelExchangeOpenOrders(ctx, sentForceExitOrderIDs); err != nil {
+		return err
+	}
+
 	// --- 第二段階：証券会社側でのロック解除を待機しつつ、全決済を完遂する ---
 	safety := 0
 	var lastGetPosErr error
 	lastRemainingCount := 0
+	sentTrackedExit := false
 	for {
 		fmt.Println("🔍 最終ポジション確認を実行します...")
+		if sentTrackedExit {
+			c.syncTrackedOrders(ctx)
+		}
 		positions, err := c.marketGateway.GetPositions(ctx, order.PRODUCT_MARGIN)
 		if err != nil {
 			lastGetPosErr = err
@@ -226,6 +280,7 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 		} else {
 			lastGetPosErr = nil
 			remainingCount := 0
+			hasHeldPosition := false
 			for _, pos := range positions {
 				if pos.LeavesQty <= 0 {
 					continue
@@ -233,6 +288,7 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 				remainingCount++
 				closeableQty := pos.CloseableQty()
 				if closeableQty <= 0 {
+					hasHeldPosition = true
 					fmt.Printf("⏳ [%s] 建玉(HoldID: %s, 残: %.0f株)は全量拘束中(HoldQty: %.0f株)のため、キャンセル浸透・約定完了を待機します\n",
 						pos.Symbol, pos.ExecutionID, pos.LeavesQty, pos.HoldQty)
 					continue
@@ -241,13 +297,35 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 				fmt.Printf("⚠️ 警告: 建玉が残っています！ 銘柄: %s, 発注可能数量: %.0f株 (残: %.0f株, 拘束: %.0f株), 状態: %s\n",
 					pos.Symbol, closeableQty, pos.LeavesQty, pos.HoldQty, pos.Action)
 
-				ord := buildForceExitOrder(pos, closeableQty)
+				tracker := c.findForceExitTracker(pos.Symbol)
+				var (
+					sniperID string
+					ord      *order.Order
+				)
+				if tracker != nil {
+					sniperID, ord = tracker.PrepareForceExitOrder(pos, closeableQty)
+				}
+				if ord == nil {
+					ord = buildForceExitOrder(pos, closeableQty)
+					tracker = nil
+				}
 				fmt.Printf("🔥 成行で強制決済を試みます: %s (%s %.0f株)\n", pos.Symbol, ord.Action, ord.OrderQty)
 
-				updatedOrder, err := c.marketGateway.SendOrder(ctx, order.SendOrderInput{Order: ord})
+				updatedOrder, err := c.marketGateway.SendOrder(ctx, order.SendOrderInput{Order: ord, SniperID: sniperID})
 				if err != nil {
 					fmt.Printf("❌ [%s] 強制決済エラー: %v\n", pos.Symbol, err)
+					if tracker != nil {
+						c.handleTrackedSendError(tracker, sniperID, ord, err)
+						sentTrackedExit = true
+					}
 				} else {
+					if updatedOrder != nil && updatedOrder.ID != "" {
+						sentForceExitOrderIDs[updatedOrder.ID] = true
+					}
+					if tracker != nil {
+						tracker.UpdateOrderID(sniperID, ord, updatedOrder.ID)
+						sentTrackedExit = true
+					}
 					ord = updatedOrder
 				}
 				// 🌟 連射を避けるために少し待機
@@ -258,8 +336,18 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 			lastRemainingCount = remainingCount
 
 			if remainingCount == 0 {
+				// 強制撤退前から板に出ていた決済注文の約定や、SendOrder タイムアウト後に取引所で約定した
+				// 墓標注文も含め、終了前に必ず取引所の最新注文状態をドメインへ同期して日次損益を計上する。
+				c.syncTrackedOrders(ctx)
 				fmt.Println("✅ 【完全勝利】すべての建玉の決済が確認されました。ノーポジションです。")
 				return nil
+			}
+
+			if hasHeldPosition {
+				// 建玉が拘束中の場合、未把握の取引所注文が残っている可能性があるため再照会してキャンセルする
+				if err := c.cancelExchangeOpenOrders(ctx, sentForceExitOrderIDs); err != nil {
+					return err
+				}
 			}
 
 			if safety == 0 {
@@ -282,10 +370,103 @@ func (c *PositionCleaner) CleanAllPositions(ctx context.Context) error {
 	}
 
 	fmt.Println("⚠️ 警告: 一部の建玉が未決済のままですが、強制決済プロセスを終了します。持ち越しリスクに注意してください。")
+	c.syncTrackedOrders(ctx)
 	if lastGetPosErr != nil {
 		return fmt.Errorf("強制決済プロセスがリトライ上限に達しました（建玉取得失敗）: %w", lastGetPosErr)
 	}
 	return fmt.Errorf("強制決済プロセスがリトライ上限に達しましたが、未決済の建玉が %d 件残っています（持ち越しリスクあり）", lastRemainingCount)
+}
+
+// cancelExchangeOpenOrders は取引所 API から未完了注文を直接照会し、
+// PositionCleaner 自身が発注した強制決済注文以外の未完了注文を確実にキャンセルします。
+func (c *PositionCleaner) cancelExchangeOpenOrders(ctx context.Context, skipOrderIDs map[string]bool) error {
+	ords, err := c.marketGateway.GetOrders(ctx)
+	if err != nil {
+		fmt.Printf("⚠️ 取引所注文の再確認エラー (続行します): %v\n", err)
+		return nil
+	}
+	for _, o := range ords.Orders {
+		if o.ID == "" || o.Symbol == "" || o.IsCompleted() || o.IsCancelSent() {
+			continue
+		}
+		if skipOrderIDs[o.ID] {
+			continue
+		}
+		if c.canceledOrderIDs != nil && c.canceledOrderIDs[o.ID] {
+			continue
+		}
+		fmt.Printf("🛑 [%s] 取引所残存注文(ID: %s)をキャンセル中...\n", o.Symbol, o.ID)
+		if err := c.marketGateway.CancelOrder(ctx, o.ID); err != nil {
+			fmt.Printf("❌ [%s] 取引所残存注文キャンセルエラー (ID: %s): %v\n", o.Symbol, o.ID, err)
+		} else {
+			now := time.Now()
+			for _, t := range c.targets {
+				if updater, ok := t.(OrderCancelStateUpdater); ok {
+					updater.MarkOrderCancelSent(o.ID, now)
+				}
+			}
+			if c.canceledOrderIDs != nil {
+				c.canceledOrderIDs[o.ID] = true
+			}
+		}
+		if err := sleepWithContext(ctx, c.orderInterval); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *PositionCleaner) findForceExitTracker(symbolCode string) ForceExitOrderTracker {
+	for _, t := range c.targets {
+		tracker, ok := t.(ForceExitOrderTracker)
+		if !ok {
+			continue
+		}
+		if ms, ok := t.(multiSymbolTarget); ok {
+			for _, code := range ms.GetSymbolCodes() {
+				if code == symbolCode {
+					return tracker
+				}
+			}
+			continue
+		}
+		if t.GetSymbolCode() == symbolCode {
+			return tracker
+		}
+	}
+	return nil
+}
+
+func (c *PositionCleaner) handleTrackedSendError(tracker ForceExitOrderTracker, sniperID string, ord *order.Order, err error) {
+	if errors.Is(err, order.ErrDispatchQueueBypass) || errors.Is(err, order.ErrOrderSkipped) {
+		tracker.DestroySendingOrder(sniperID, ord)
+		return
+	}
+	var rejectErr order.RejectError
+	if errors.As(err, &rejectErr) && rejectErr.IsRejected() {
+		tracker.HandleOrderRejection(sniperID, ord, err)
+		return
+	}
+	tracker.FailSendingOrder(sniperID, ord)
+}
+
+func (c *PositionCleaner) syncTrackedOrders(ctx context.Context) {
+	var trackers []ForceExitOrderTracker
+	for _, t := range c.targets {
+		if tracker, ok := t.(ForceExitOrderTracker); ok {
+			trackers = append(trackers, tracker)
+		}
+	}
+	if len(trackers) == 0 {
+		return
+	}
+	ords, err := c.marketGateway.GetOrders(ctx)
+	if err != nil || len(ords.Orders) == 0 {
+		return
+	}
+	for _, tracker := range trackers {
+		tracker.UpdateOrders(ords)
+	}
 }
 
 func buildForceExitOrder(pos position.Position, qty float64) *order.Order {

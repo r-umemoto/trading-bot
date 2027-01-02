@@ -320,6 +320,16 @@ func (o *PairTradingOperation) CancelPendingOrder(orderID string) {
 	o.nestB.CancelPendingOrder(orderID)
 }
 
+func (o *PairTradingOperation) PrepareForceExitOrder(pos position.Position, qty float64) (string, *order.Order) {
+	if pos.Symbol == o.nestA.SymbolCode {
+		return o.nestA.PrepareForceExitOrder(pos, qty)
+	}
+	if pos.Symbol == o.nestB.SymbolCode {
+		return o.nestB.PrepareForceExitOrder(pos, qty)
+	}
+	return "", nil
+}
+
 func (o *PairTradingOperation) OrderlyExit() {
 	o.nestA.OrderlyExit()
 	o.nestB.OrderlyExit()

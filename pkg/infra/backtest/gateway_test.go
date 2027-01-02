@@ -519,3 +519,78 @@ func TestSyncBacktestGateway_VolumeDeltaResetNoNegative(t *testing.T) {
 	}
 }
 
+// C-6 回帰テスト: 寄り前（Price=0）での0円約定や、ストップ高（BestAsk=0）・ストップ安（BestBid=0）での
+// 架空の反対板による約定が発生せず、実在する気配方向の注文のみが約定することを検証する。
+func TestSyncBacktestGateway_ZeroPriceAndStopLimitGuards(t *testing.T) {
+	g := NewSyncBacktestGateway(ExecutionModelTouch, 0)
+	baseTime, _ := time.Parse("15:04:05.000", "08:59:00.000")
+
+	mktBuy, err := g.SendOrder(context.Background(), order.SendOrderInput{
+		Order: order.NewOrder("mkt-buy", "7203", order.ACTION_BUY, 0, 100, order.WithType(order.ORDER_TYPE_MARKET)),
+	})
+	if err != nil {
+		t.Fatalf("SendOrder mktBuy failed: %v", err)
+	}
+	limBuy, err := g.SendOrder(context.Background(), order.SendOrderInput{
+		Order: order.NewOrder("lim-buy", "7203", order.ACTION_BUY, 5000, 100, order.WithType(order.ORDER_TYPE_LIMIT)),
+	})
+	if err != nil {
+		t.Fatalf("SendOrder limBuy failed: %v", err)
+	}
+
+	// 1. 寄り前気配 (Price=0, BestAsk=0, BestBid=0) -> 0円で約定してはならない
+	g.ProcessTick(tick.Tick{
+		Symbol:           "7203",
+		Price:            0,
+		BestAsk:          tick.FirstQuote{Price: 0},
+		BestBid:          tick.FirstQuote{Price: 0},
+		CurrentPriceTime: baseTime,
+	})
+	if g.orders[mktBuy.ID].IsFilled() || g.orders[limBuy.ID].IsFilled() {
+		t.Fatalf("expected orders NOT to fill at Price=0 pre-open tick")
+	}
+
+	// 2. ストップ高買い気配 (Price=5000, BestBid=5000, BestAsk=0: 売り板なし)
+	// -> 買い成行・買い指値(5000)は約定してはならないが、売り注文は BestBid(5000) にぶつけて約定できること
+	g.ProcessTick(tick.Tick{
+		Symbol:           "7203",
+		Price:            5000,
+		BestAsk:          tick.FirstQuote{Price: 0, Qty: 0},
+		BestBid:          tick.FirstQuote{Price: 5000, Qty: 50000},
+		CurrentPriceTime: baseTime.Add(10 * time.Minute),
+	})
+	if g.orders[mktBuy.ID].IsFilled() || g.orders[limBuy.ID].IsFilled() {
+		t.Fatalf("expected BUY orders NOT to fill at Stop-High when BestAsk=0")
+	}
+
+	// 3. ストップ安売り気配 (別銘柄 9984: Price=3000, BestAsk=3000, BestBid=0: 買い板なし)
+	// -> 空売り注文は約定せず、買い注文は BestAsk(3000) で約定すること
+	mktSell, err := g.SendOrder(context.Background(), order.SendOrderInput{
+		Order: order.NewOrder("mkt-sell", "9984", order.ACTION_SELL, 0, 100, order.WithType(order.ORDER_TYPE_MARKET)),
+	})
+	if err != nil {
+		t.Fatalf("SendOrder mktSell failed: %v", err)
+	}
+	mktBuyStopLow, err := g.SendOrder(context.Background(), order.SendOrderInput{
+		Order: order.NewOrder("mkt-buy-sl", "9984", order.ACTION_BUY, 0, 100, order.WithType(order.ORDER_TYPE_MARKET)),
+	})
+	if err != nil {
+		t.Fatalf("SendOrder mktBuyStopLow failed: %v", err)
+	}
+
+	g.ProcessTick(tick.Tick{
+		Symbol:           "9984",
+		Price:            3000,
+		BestAsk:          tick.FirstQuote{Price: 3000, Qty: 40000},
+		BestBid:          tick.FirstQuote{Price: 0, Qty: 0},
+		CurrentPriceTime: baseTime.Add(11 * time.Minute),
+	})
+	if g.orders[mktSell.ID].IsFilled() {
+		t.Fatalf("expected SELL order NOT to fill at Stop-Low when BestBid=0")
+	}
+	if !g.orders[mktBuyStopLow.ID].IsFilled() || g.orders[mktBuyStopLow.ID].AveragePrice() != 3000 {
+		t.Fatalf("expected BUY order at Stop-Low to fill at BestAsk=3000, got status=%v avgPrice=%f",
+			g.orders[mktBuyStopLow.ID].Status(), g.orders[mktBuyStopLow.ID].AveragePrice())
+	}
+}
+

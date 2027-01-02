@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/r-umemoto/trading-bot/pkg/domain/order"
+	"github.com/r-umemoto/trading-bot/pkg/domain/position"
 	"github.com/r-umemoto/trading-bot/pkg/domain/sniper"
 	"github.com/r-umemoto/trading-bot/pkg/domain/sniper/strategy"
 	"github.com/r-umemoto/trading-bot/pkg/domain/symbol"
@@ -666,6 +667,108 @@ func TestOrderTracker_Update_ExitExecutionWithKnownHoldID(t *testing.T) {
 	// 4. HoldID と ExecutionID が異なっていても、PositionTracker に建玉が存在するため保留されず直ちに適用されること
 	if executedID != "20261022E02N87546499" {
 		t.Fatalf("expected exit execution to be processed immediately, but got '%s'", executedID)
+	}
+}
+
+// C-1 回帰テスト: 複数建玉（H1, H2）を束ねた返済注文が分割約定（Exec1 -> Exec2）した際、
+// 1回目の約定で H1 が消滅しても 2回目の約定が「H1未着」として永久保留されず、全ロットの決済と実現損益が計上されること。
+func TestOrderTracker_Update_MultiLotPartialFillExit_AppliesAllExecutions(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	s := sniper.NewSniper("s1", sym, sniper.NewInstructionStrategy(), &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := sniper.NewSniperNest("7203", sym, []*sniper.Sniper{s}, nil)
+	now := time.Now()
+
+	// 野良建玉採用ルート（processedExecutions 未経由の H1）と通常エントリー約定ルート（H2）の混在でも検証
+	nest.ReconcilePositions([]position.Position{
+		{
+			ExecutionID: "H1_ORPHAN",
+			Symbol:      "7203",
+			Exchange:    order.EXCHANGE_TOSHO,
+			Action:      order.ACTION_BUY,
+			TradeType:   order.TRADE_TYPE_GENERAL_DAY,
+			AccountType: order.ACCOUNT_SPECIAL,
+			LeavesQty:   200, // 200株中100株のみを今回の返済注文で決済するケースも同時に検証
+			Price:       2000,
+		},
+	})
+
+	entry2 := order.NewOrder("ord-entry-2", "7203", order.ACTION_BUY, 2010, 100)
+	entry2.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+	nest.AddOrder("s1", entry2)
+	nest.Update(order.Orders{
+		Orders: []order.Order{
+			{
+				ID:         "ord-entry-2",
+				Symbol:     "7203",
+				Action:     order.ACTION_BUY,
+				OrderQty:   100,
+				CumQty:     100,
+				CashMargin: order.CASH_MARGIN_MARGIN_ENTRY,
+				Executions: []order.Execution{
+					{ID: "H2_NORMAL", Price: 2010, Qty: 100, ExecutionTime: now},
+				},
+			},
+		},
+	}, now)
+
+	// H1 から 100株 + H2 から 100株 = 計 200株の返済注文
+	exitOrd := order.NewOrder("ord-exit-multi", "7203", order.ACTION_SELL, 0, 200,
+		order.WithType(order.ORDER_TYPE_MARKET),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+		order.WithRequest(&order.OrderRequest{
+			ClosePositions: []order.ClosePosition{
+				{HoldID: "H1_ORPHAN", Qty: 100},
+				{HoldID: "H2_NORMAL", Qty: 100},
+			},
+		}),
+	)
+	exitOrd.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+	nest.AddOrder("s1", exitOrd)
+
+	// 分割約定1回目 (100株 @ 2030 -> H1_ORPHAN の 100株分を決済、PnL = +3000)
+	apiExit := *exitOrd
+	apiExit.CumQty = 100
+	apiExit.Executions = []order.Execution{
+		{ID: "EXIT_EXEC_1", Price: 2030, Qty: 100, ExecutionTime: now.Add(time.Second)},
+	}
+	nest.Update(order.Orders{Orders: []order.Order{apiExit}}, now.Add(time.Second))
+
+	if gotHold := nest.HoldQty("s1"); gotHold != 200 {
+		t.Fatalf("expected 200 shares remaining after 1st partial exit, got %f", gotHold)
+	}
+
+	// 分割約定2回目 (100株 @ 2040 -> H1_ORPHAN の残り100株ではなく H2_NORMAL の100株分を決済、PnL = +3000)
+	apiExit.CumQty = 200
+	apiExit.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+	apiExit.Executions = append(apiExit.Executions, order.Execution{
+		ID: "EXIT_EXEC_2", Price: 2040, Qty: 100, ExecutionTime: now.Add(2 * time.Second),
+	})
+	nest.Update(order.Orders{Orders: []order.Order{apiExit}}, now.Add(2*time.Second))
+
+	// H1_ORPHAN の残り100株のみ保有（H2_NORMAL は完全決済済み）、実現損益 +6000 (2トレード分) が計上されていること
+	if gotHold := nest.HoldQty("s1"); gotHold != 100 {
+		t.Fatalf("expected 100 shares (H1 remainder) after 2nd partial exit, got %f", gotHold)
+	}
+	perf := nest.GetPerformance("s1")
+	if perf.RealizedPnL != 6000 {
+		t.Fatalf("expected RealizedPnL 6000 (+3000 on H1 + +3000 on H2), got %f", perf.RealizedPnL)
+	}
+
+	// レビュー指摘 #3: 既に全指定数量を消し込み済みの注文に対して万一再呼び出しが起きても、
+	// 無制限 FIFO に落下して H1_ORPHAN の残り 100株を誤消去しないこと。
+	pt := sniper.NewPositionTracker(nil)
+	pt.ApplyExecution("s1", "7203", order.Execution{ID: "H_PART", Price: 2000, Qty: 200}, order.ACTION_BUY, nil, nil)
+	exitReq := order.NewOrder("ord-exhaust", "7203", order.ACTION_SELL, 0, 100,
+		order.WithType(order.ORDER_TYPE_MARKET),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+		order.WithRequest(&order.OrderRequest{
+			ClosePositions: []order.ClosePosition{{HoldID: "H_PART", Qty: 100}},
+		}),
+	)
+	pt.ApplyExecution("s1", "7203", order.Execution{ID: "EX_1", Price: 2010, Qty: 100}, order.ACTION_SELL, exitReq, nil)
+	pt.ApplyExecution("s1", "7203", order.Execution{ID: "EX_2_DUP", Price: 2010, Qty: 100}, order.ACTION_SELL, exitReq, nil)
+	if got := pt.HoldQty(); got != 100 {
+		t.Fatalf("expected remaining 100 shares of H_PART not to be wiped by FIFO fallback, got %f", got)
 	}
 }
 

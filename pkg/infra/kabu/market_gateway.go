@@ -32,21 +32,14 @@ var kabuJSTLocation = func() *time.Location {
 
 func NewMarketGateway(client *api.KabuClient, wsClient *api.WSClient) *MarketGateway {
 	m := &MarketGateway{
-		client:              client,
-		wsClient:            wsClient,
-		tickChannels:        make(map[string]chan tick.Tick),
-		orderChannels:       make(map[string]chan order.Orders),
-		ifdTracker:          make(map[string]*order.Order),
-		childToParent:       make(map[string]string),
-		childClosePositions: make(map[string][]order.ClosePosition),
-		firedExecutions:     make(map[string]bool),
-		inFlightExecutions:  make(map[string]bool),
-		failedExecAttempts:  make(map[string]int),
-		completedChildSeen:  make(map[string]time.Time),
-		ifdChildRetainTTL:   defaultIFDChildRetainTTL,
-		registeredSymbols:   make(map[string]market.ResisterSymbolRequest),
-		shortDisabledUntil:  make(map[string]time.Time),
-		dataDir:             "./data/ticks",
+		client:             client,
+		wsClient:           wsClient,
+		tickChannels:       make(map[string]chan tick.Tick),
+		orderChannels:      make(map[string]chan order.Orders),
+		ifd:                NewIFDEmulator(),
+		registeredSymbols:  make(map[string]market.ResisterSymbolRequest),
+		shortDisabledUntil: make(map[string]time.Time),
+		dataDir:            "./data/ticks",
 	}
 	kabuProvider := NewKabuHistoricalFeederProvider(m.client)
 	m.dataPool = tick.NewDefaultDataPool(kabuProvider)
@@ -85,16 +78,9 @@ type MarketGateway struct {
 	dataPool      tick.DataPool
 	dispatcher    *OrderDispatcher
 
-	// IFD tracking fields
-	ifdMu               sync.Mutex
-	ifdTracker          map[string]*order.Order          // Key: Parent Order ID -> Value: Child Order
-	childToParent       map[string]string                // Key: Child Broker ID -> Value: Parent Broker ID
-	childClosePositions map[string][]order.ClosePosition // Key: Child Broker ID -> Value: ClosePositions specified
-	firedExecutions     map[string]bool                  // Key: Execution ID -> Value: Confirmed child order sent
-	inFlightExecutions  map[string]bool                  // Key: Execution ID -> Value: Child order currently in-flight
-	failedExecAttempts  map[string]int                   // Key: Execution ID -> Value: Consecutive failed attempts
-	completedChildSeen  map[string]time.Time             // Key: Child Broker ID -> Value: First completed observation time
-	ifdChildRetainTTL   time.Duration                    // 完了済み IFD 子注文メタ情報の保持期間（デフォルト 30秒）
+	// IFD emulation component
+	ifdOnce sync.Once
+	ifd     *IFDEmulator
 
 	// Registered symbols tracking for reconnection
 	regMu             sync.RWMutex
@@ -122,8 +108,6 @@ type MarketGateway struct {
 }
 
 const (
-	maxIFDRetryAttempts        = 5
-	defaultIFDChildRetainTTL   = 30 * time.Second
 	defaultZeroTickTimeout     = 90 * time.Second
 	defaultZeroTickCheckPeriod = 15 * time.Second
 	defaultReconnectBackoff    = 1 * time.Second
@@ -131,6 +115,15 @@ const (
 	defaultBoardSyncReqTimeout = 3 * time.Second
 	maxZeroTickBackoffShift    = 3 // 最大 2^3 = 8倍（90s -> 180s -> 360s -> 720s）
 )
+
+func (m *MarketGateway) ensureIFD() *IFDEmulator {
+	m.ifdOnce.Do(func() {
+		if m.ifd == nil {
+			m.ifd = NewIFDEmulator()
+		}
+	})
+	return m.ifd
+}
 
 func (m *MarketGateway) now() time.Time {
 	if m.nowFunc != nil {
@@ -237,6 +230,11 @@ func (m *MarketGateway) SendOrder(ctx context.Context, input order.SendOrderInpu
 	resCh := m.dispatcher.Submit(jobID, input.Order.Symbol, input.Order, "", priority)
 	select {
 	case <-ctx.Done():
+		// ディスパッチャの送信待ちキューにまだ滞留している場合は即座に取り消し、
+		// 呼び出し元タイムアウト後に孤児化した実注文が送信されるのを防ぐ。
+		if ord != nil && ord.ID != "" {
+			m.dispatcher.CancelPendingJob(ord.ID)
+		}
 		return input.Order, ctx.Err()
 	case res := <-resCh:
 		if res.Error != nil {
@@ -251,11 +249,6 @@ func (m *MarketGateway) SendOrder(ctx context.Context, input order.SendOrderInpu
 			return input.Order, res.Error
 		}
 		if res.Order != nil {
-			if res.Order.IfDone != nil {
-				m.ifdMu.Lock()
-				m.ifdTracker[res.Order.ID] = res.Order.IfDone
-				m.ifdMu.Unlock()
-			}
 			return res.Order, nil
 		}
 		return input.Order, nil
@@ -267,7 +260,10 @@ func buildOrderJobKey(input order.SendOrderInput) (string, int) {
 	priority := 10 // Entry
 	jobID := ord.ID
 
-	if ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT {
+	isExit := ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT ||
+		(ord.Request != nil && (ord.Request.ClosePositionOrder != order.CLOSE_POSITION_ORDER_NONE || len(ord.Request.ClosePositions) > 0))
+
+	if isExit {
 		priority = 20 // Exit
 		if ord.Request != nil && len(ord.Request.ClosePositions) > 0 {
 			if len(ord.Request.ClosePositions) == 1 {
@@ -441,6 +437,11 @@ func (m *MarketGateway) SendOrderRaw(ctx context.Context, input order.SendOrderI
 	ord.ToPending()
 	ord.ToActive() // API送信成功・受付完了としてACTIVEへ遷移
 
+	// 取引所が親注文を受け付けた瞬間に IFDEmulator へアトミックに登録する（SendOrder 側の ctx キャンセル競合を構造的に排除）
+	if ord.IfDone != nil {
+		m.ensureIFD().RegisterParent(ord.ID, ord.IfDone)
+	}
+
 	return ord, nil
 }
 
@@ -582,20 +583,7 @@ func (m *MarketGateway) GetOrders(ctx context.Context) (order.Orders, error) {
 				},
 			)
 		}
-		m.ifdMu.Lock()
-		if m.childToParent != nil {
-			if parentID, ok := m.childToParent[ord.ID]; ok {
-				o.ParentOrderID = parentID
-			}
-		}
-		if m.childClosePositions != nil {
-			if closePositions, ok := m.childClosePositions[ord.ID]; ok {
-				o.Request = &order.OrderRequest{
-					ClosePositions: closePositions,
-				}
-			}
-		}
-		m.ifdMu.Unlock()
+		m.ensureIFD().RestoreChildMetadata(o)
 
 		domainOrders = append(domainOrders, *o)
 	}
@@ -722,162 +710,12 @@ func (m *MarketGateway) dispatchOrderReport(symbol string, ch chan order.Orders,
 }
 
 func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) {
-	m.ifdMu.Lock()
-	defer m.ifdMu.Unlock()
-
-	if len(m.ifdTracker) == 0 && len(m.childToParent) == 0 && len(m.childClosePositions) == 0 {
-		return
-	}
-
-	now := time.Now()
-	retainTTL := m.ifdChildRetainTTL
-	if retainTTL <= 0 {
-		retainTTL = defaultIFDChildRetainTTL
-	}
-
-	for _, ord := range ords.Orders {
-		// 完了済みの IFD 子注文メタ情報 (childToParent / childClosePositions) の初回完了時刻を記録
-		if ord.IsCompleted() {
-			_, hasParent := m.childToParent[ord.ID]
-			_, hasClose := m.childClosePositions[ord.ID]
-			if hasParent || hasClose {
-				if m.completedChildSeen == nil {
-					m.completedChildSeen = make(map[string]time.Time)
-				}
-				if _, exists := m.completedChildSeen[ord.ID]; !exists {
-					m.completedChildSeen[ord.ID] = now
-				}
-			}
-		}
-
-		childTemplate, tracked := m.ifdTracker[ord.ID]
-		if !tracked {
-			continue
-		}
-
-		// 親注文に紐づく約定をすべてチェック
-		for _, exec := range ord.Executions {
-			// すでに発注成功済み・送信中・リトライ上限超過ならスキップ
-			if m.firedExecutions[exec.ID] || m.inFlightExecutions[exec.ID] || m.failedExecAttempts[exec.ID] >= maxIFDRetryAttempts {
-				continue
-			}
-
-			fmt.Printf("⚡ [MarketGateway] IFD部分約定を検知: 親注文(%s) 約定ID(%s) %.0f株 -> 子注文を即時発注します\n",
-				ord.ID, exec.ID, exec.Qty)
-
-			// 二重送信防止のため送信中・発火中マークを立て、失敗時はロールバックして次回ポーリングで再試行する
-			if m.firedExecutions == nil {
-				m.firedExecutions = make(map[string]bool)
-			}
-			m.firedExecutions[exec.ID] = true
-			if m.inFlightExecutions == nil {
-				m.inFlightExecutions = make(map[string]bool)
-			}
-			m.inFlightExecutions[exec.ID] = true
-
-			// この部分約定専用の決済注文をクローンして作成
-			execChild := m.cloneChildOrderForExecution(childTemplate, exec)
-			execID := exec.ID
-
-			go func(c *order.Order, parentID string, eid string) {
-				resCh := m.dispatcher.Submit(c.ID, c.Symbol, c, "", 20)
-				res := <-resCh
-				m.ifdMu.Lock()
-				delete(m.inFlightExecutions, eid)
-				if res.Error != nil {
-					delete(m.firedExecutions, eid)
-					if m.failedExecAttempts == nil {
-						m.failedExecAttempts = make(map[string]int)
-					}
-					m.failedExecAttempts[eid]++
-					attempts := m.failedExecAttempts[eid]
-					m.ifdMu.Unlock()
-					fmt.Printf("⚠️ [MarketGateway] 部分決済自動発注失敗 (Symbol: %s, ExecID: %s, Attempt: %d/%d): %v\n",
-						c.Symbol, eid, attempts, maxIFDRetryAttempts, res.Error)
-				} else {
-					m.firedExecutions[eid] = true
-					if m.childToParent == nil {
-						m.childToParent = make(map[string]string)
-					}
-					m.childToParent[res.OrderID] = parentID
-					if m.childClosePositions == nil {
-						m.childClosePositions = make(map[string][]order.ClosePosition)
-					}
-					var closePos []order.ClosePosition
-					if c.Request != nil {
-						closePos = c.Request.ClosePositions
-					}
-					m.childClosePositions[res.OrderID] = closePos
-					m.ifdMu.Unlock()
-					fmt.Printf("✅ [MarketGateway] 部分決済自動発注成功 (ID: %s, ExecID: %s)\n",
-						res.OrderID, eid)
-				}
-			}(execChild, ord.ID, execID)
-		}
-
-		// 親注文が完全に終了（完全約定、キャンセル、失効）し、
-		// かつすべての約定に対して決済が確定（またはリトライ上限到達）したら、トラッカーおよび約定追跡マップから解放する
-		if ord.IsCompleted() && m.allExecutionsResolved(ord) {
-			delete(m.ifdTracker, ord.ID)
-			for _, exec := range ord.Executions {
-				delete(m.firedExecutions, exec.ID)
-				delete(m.failedExecAttempts, exec.ID)
-			}
-		}
-	}
-
-	// 配信猶予期間（retainTTL）を経過した完了済み子注文は、/orders レスポンスから消えた後でも確実に解放する
-	for childID, firstSeen := range m.completedChildSeen {
-		if now.Sub(firstSeen) >= retainTTL {
-			delete(m.childToParent, childID)
-			delete(m.childClosePositions, childID)
-			delete(m.completedChildSeen, childID)
-		}
-	}
+	m.ensureIFD().CheckAndFire(ctx, ords, m.dispatcher)
 }
 
-// allExecutionsResolved は親注文のすべての約定に対して、決済注文が確定（またはリトライ上限到達）したかを判定します
-func (m *MarketGateway) allExecutionsResolved(ord order.Order) bool {
-	for _, exec := range ord.Executions {
-		if m.inFlightExecutions[exec.ID] {
-			return false
-		}
-		if !m.firedExecutions[exec.ID] && m.failedExecAttempts[exec.ID] < maxIFDRetryAttempts {
-			return false
-		}
-	}
-	return true
-}
-
-// cloneChildOrderForExecution は子注文のテンプレートから特定の約定用の決済注文を作成します
-func (m *MarketGateway) cloneChildOrderForExecution(template *order.Order, exec order.Execution) *order.Order {
-	child := order.NewOrder(
-		order.GenerateLocalID(),
-		template.Symbol,
-		template.Action,
-		template.OrderPrice,
-		exec.Qty, // 部分約定した数量と同じにする
-		order.WithType(template.Type),
-		order.WithCashMargin(template.CashMargin),
-		order.WithReason(template.Reason),
-	)
-
-	// 決済指定（ClosePositions）をピンポイントで構築
-	child.Request = &order.OrderRequest{
-		Exchange:        template.Request.Exchange,
-		SecurityType:    template.Request.SecurityType,
-		MarginTradeType: template.Request.MarginTradeType,
-		AccountType:     template.Request.AccountType,
-		ClosePositions: []order.ClosePosition{
-			{
-				HoldID: exec.ID, // 取引所から届いた本物の約定ID
-				Qty:    exec.Qty,
-			},
-		},
-		ClosePositionOrder: order.CLOSE_POSITION_ORDER_NONE,
-	}
-
-	return child
+// DisableIFDEmulation は強制撤退・シャットダウン時に未発火の IFD 子注文自動発火を停止します。
+func (m *MarketGateway) DisableIFDEmulation() {
+	m.ensureIFD().Disable()
 }
 
 // ensureDispatcherStarted は Listen() 呼び出し前（例: 起動時 CleanupOnStartup）に

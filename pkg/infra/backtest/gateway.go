@@ -148,6 +148,12 @@ func (g *SyncBacktestGateway) DataPool() tick.DataPool {
 
 func (g *SyncBacktestGateway) SendOrder(ctx context.Context, input order.SendOrderInput) (*order.Order, error) {
 	ord := input.Order
+	if ord == nil {
+		return nil, fmt.Errorf("order is nil")
+	}
+	if ord.Type != order.ORDER_TYPE_MARKET && ord.Type != order.ORDER_TYPE_LIMIT {
+		return nil, fmt.Errorf("注文種別が不正です (OrderType: %d)", ord.Type)
+	}
 
 	// 信用返済または決済順序が指定されている場合は返済注文と判定
 	isExit := ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT ||
@@ -345,17 +351,31 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 		}
 
 		// 約定判定
+		// 1. 現値が 0 以下（寄り前気配・値付かず）または特別気配停止中は連続約定させない
+		if t.Price <= 0 || t.CurrentPriceStatus == tick.PRICE_STATUS_SPECIAL {
+			continue
+		}
+
 		askPrice := t.BestAsk.Price
 		bidPrice := t.BestBid.Price
-		if askPrice == 0 || bidPrice == 0 {
+		// 最良売気配・最良買気配の両方が未設定の簡易テストデータのみ t.Price にフォールバックする。
+		// 片側のみ 0（ストップ高買い気配 BestAsk=0 / ストップ安売り気配 BestBid=0 等）の場合は、
+		// 実市場に存在しない反対板を捏造しないよう 0 のまま保持し、該当方向の約定をブロックする。
+		if askPrice <= 0 && bidPrice <= 0 {
 			askPrice = t.Price
 			bidPrice = t.Price
 		}
 
 		if g.orderTypes[id] == order.ORDER_TYPE_MARKET {
 			if ord.Action == order.ACTION_BUY {
+				if askPrice <= 0 {
+					continue
+				}
 				g.executeAll(id, askPrice)
 			} else {
+				if bidPrice <= 0 {
+					continue
+				}
 				g.executeAll(id, bidPrice)
 			}
 			hasCompleted = true
@@ -364,6 +384,9 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 		}
 
 		if ord.Action == order.ACTION_BUY {
+			if askPrice <= 0 {
+				continue
+			}
 			if askPrice < ord.OrderPrice {
 				g.executeAll(id, askPrice)
 				hasCompleted = true
@@ -375,6 +398,9 @@ func (g *SyncBacktestGateway) ProcessTick(t tick.Tick) {
 				}
 			}
 		} else {
+			if bidPrice <= 0 {
+				continue
+			}
 			if bidPrice > ord.OrderPrice {
 				g.executeAll(id, bidPrice)
 				hasCompleted = true

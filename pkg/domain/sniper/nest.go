@@ -702,6 +702,85 @@ func (n *SniperNest) CancelPendingOrder(orderID string) {
 	n.orders.CancelPendingOrder(orderID)
 }
 
+func (n *SniperNest) resolveDefaultSniperIDLocked(posAction order.Action) string {
+	wantShort := (posAction == order.ACTION_SELL)
+	for _, s := range n.snipers {
+		if wantShort && strings.Contains(s.ID, "short") {
+			return s.ID
+		}
+		if !wantShort && strings.Contains(s.ID, "long") {
+			return s.ID
+		}
+	}
+	if len(n.snipers) > 0 {
+		return n.snipers[0].ID
+	}
+	return n.SymbolCode
+}
+
+// PrepareForceExitOrder は強制撤退（15:23 / シャットダウン）による成行返済注文を
+// SniperNest / OrderTracker / PositionTracker の正規ルートに登録して返します。
+// これにより強制決済約定時も通常取引と同様に実現損益・勝敗数・POSITION_CLOSED ログが計上されます。
+func (n *SniperNest) PrepareForceExitOrder(pos position.Position, qty float64) (string, *order.Order) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if pos.Symbol != n.SymbolCode || qty <= 0 {
+		return "", nil
+	}
+
+	fallbackSniperID := n.resolveDefaultSniperIDLocked(pos.Action)
+	sniperID := n.positions.EnsurePositionAndGetSniperID(pos, fallbackSniperID)
+	if sniperID == "" {
+		sniperID = fallbackSniperID
+	}
+
+	exitAction := order.ACTION_SELL
+	if pos.Action == order.ACTION_SELL {
+		exitAction = order.ACTION_BUY
+	}
+
+	req := &order.OrderRequest{
+		Exchange:        pos.Exchange,
+		SecurityType:    order.SECURITY_TYPE_STOCK,
+		MarginTradeType: pos.TradeType,
+		AccountType:     pos.AccountType,
+	}
+	if req.Exchange == order.EXCHANGE_NONE && len(n.snipers) > 0 {
+		req.Exchange = n.snipers[0].Exchange
+	}
+	if req.MarginTradeType == order.TRADE_TYPE_NONE {
+		req.MarginTradeType = order.TRADE_TYPE_GENERAL_DAY
+	}
+	if req.AccountType == order.ACCOUNT_NONE {
+		req.AccountType = order.ACCOUNT_SPECIAL
+	}
+	if pos.ExecutionID != "" {
+		req.ClosePositions = []order.ClosePosition{
+			{HoldID: pos.ExecutionID, Qty: qty},
+		}
+	} else {
+		req.ClosePositionOrder = order.CLOSE_POSITION_ASC_DAY_DEC_PL
+	}
+
+	ord := order.NewOrder(
+		order.GenerateLocalID(),
+		pos.Symbol,
+		exitAction,
+		0,
+		qty,
+		order.WithType(order.ORDER_TYPE_MARKET),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+		order.WithRequest(req),
+		order.WithReason("FORCE_EXIT"),
+	)
+	ord.CreatedAt = n.orderClockLocked()
+	ord.ToPending()
+
+	n.addOrderLocked(sniperID, ord)
+	return sniperID, ord.Clone()
+}
+
 func (n *SniperNest) addOrderLocked(sniperID string, ord *order.Order) {
 	n.orders.Add(sniperID, ord)
 	if ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT && ord.Request != nil {
@@ -858,7 +937,12 @@ func (n *SniperNest) ReconcileTarget(
 	// 反対ポジションを持つ場合は、両建てを防ぐため一旦全決済（Target=0）を優先する（エンティティの執行ポリシー）
 	effectiveTarget := target
 	if committedPos.RequiresReversal(target) {
-		effectiveTarget = strategy.TargetPosition{Qty: 0}
+		effectiveTarget = strategy.TargetPosition{
+			Qty:       0,
+			Price:     0,
+			OrderType: order.ORDER_TYPE_MARKET,
+			Reason:    target.Reason,
+		}
 	}
 	effectiveTargetQty := effectiveTarget.Qty
 
@@ -991,27 +1075,30 @@ func (n *SniperNest) ReconcileTarget(
 	}
 
 	// 期待される注文内容を定義
+	// 契約: IFD (HasIfDone / ExitPrice / ExitOrderType / ExitReason) は新規エントリー注文専用。
+	// 返済注文（手仕舞い・縮小・ドテンフラット化）単体を発注する際は effectiveTarget の価格・種別・理由を一貫して使用する。
 	var desiredPrice float64
 	var desiredOrderType order.OrderType
 	var desiredReason string
 
 	if cashMargin == order.CASH_MARGIN_MARGIN_EXIT {
-		if target.HasIfDone {
-			desiredPrice = target.ExitPrice
-			desiredOrderType = target.ExitOrderType
-			desiredReason = target.ExitReason
-		} else {
-			desiredPrice = target.Price
-			desiredOrderType = target.OrderType
-			desiredReason = target.Reason
+		desiredPrice = effectiveTarget.Price
+		desiredOrderType = effectiveTarget.OrderType
+		desiredReason = effectiveTarget.Reason
+		// 戦略が手仕舞い時に OrderType を省略（Price=0, OrderType=0）した場合は成行返済へ正規化し、
+		// 本番 API での「注文種別が不正です」拒絶やバックテストでの0円指値約定との乖離を防ぐ。
+		if desiredOrderType == 0 && desiredPrice == 0 {
+			desiredOrderType = order.ORDER_TYPE_MARKET
 		}
 	} else {
-		desiredPrice = target.Price
-		desiredOrderType = target.OrderType
-		desiredReason = target.Reason
+		desiredPrice = effectiveTarget.Price
+		desiredOrderType = effectiveTarget.OrderType
+		desiredReason = effectiveTarget.Reason
 		// 既存のエントリー注文があり、かつターゲット価格が 0 (HOLDなど) の場合は、
 		// 既存注文の価格とタイプを引き継ぐことで、不要なキャンセルを防ぐ。
-		if matchingOrder != nil && matchingOrder.CashMargin == order.CASH_MARGIN_MARGIN_ENTRY && target.Price == 0 {
+		// ただし明示的な成行エントリー（ORDER_TYPE_MARKET）への切替時は引き継がない。
+		if matchingOrder != nil && matchingOrder.CashMargin == order.CASH_MARGIN_MARGIN_ENTRY &&
+			effectiveTarget.Price == 0 && effectiveTarget.OrderType != order.ORDER_TYPE_MARKET {
 			desiredPrice = matchingOrder.OrderPrice
 			desiredOrderType = matchingOrder.Type
 		}
@@ -1040,6 +1127,7 @@ func (n *SniperNest) ReconcileTarget(
 		}
 
 		isIdentical := matchingOrder.Action == action &&
+			matchingOrder.Type == desiredSignal.OrderType &&
 			matchingOrder.OrderQty == desiredSignal.Quantity &&
 			(matchingOrder.OrderPrice == desiredSignal.Price || (math.IsNaN(matchingOrder.OrderPrice) && math.IsNaN(desiredSignal.Price))) &&
 			matchingOrder.CashMargin == cashMargin
@@ -1065,6 +1153,7 @@ func (n *SniperNest) ReconcileTarget(
 
 	if matchingOrder != nil {
 		isIdentical := matchingOrder.Action == action &&
+			matchingOrder.Type == desiredSignal.OrderType &&
 			matchingOrder.OrderQty == desiredSignal.Quantity &&
 			(matchingOrder.OrderPrice == desiredSignal.Price || (math.IsNaN(matchingOrder.OrderPrice) && math.IsNaN(desiredSignal.Price))) &&
 			matchingOrder.CashMargin == cashMargin
@@ -1128,7 +1217,12 @@ func (n *SniperNest) ReconcileTarget(
 		orderQty = desiredQty
 	}
 
-	entry, exit := n.buildOrderPairFromTarget(sniperID, target, action, orderQty, cashMargin, exchange, marginType, accountType)
+	resolvedTarget := target
+	resolvedTarget.Price = desiredSignal.Price
+	resolvedTarget.OrderType = desiredSignal.OrderType
+	resolvedTarget.Reason = desiredSignal.Reason
+
+	entry, exit := n.buildOrderPairFromTarget(sniperID, resolvedTarget, action, orderQty, cashMargin, exchange, marginType, accountType)
 	if entry == nil {
 		return nil
 	}
@@ -1197,8 +1291,10 @@ func (n *SniperNest) buildOrderPairFromTarget(
 	)
 	entry.ToPending()
 
+	// 契約: IFD決済子注文は新規エントリー注文 (!isExit) にのみ付与可能。
+	// 返済注文に IFD 子注文が誤付与されるのを構造的に遮断する。
 	var exit *order.Order
-	if target.HasIfDone {
+	if !isExit && target.HasIfDone {
 		var exitAction order.Action
 		if action == order.ACTION_BUY {
 			exitAction = order.ACTION_SELL

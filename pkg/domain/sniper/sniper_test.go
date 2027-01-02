@@ -301,6 +301,112 @@ func TestSniper_BuildOrderPairWithIfDone(t *testing.T) {
 	}
 }
 
+// C-5 回帰テスト: 保有ポジション返済・縮小・ドテン時に戦略が HasIfDone: true を返しても、
+// 返済注文には IfDone 子注文が付与されず、かつ次Tickで無限キャンセル・再発注ループに陥らないことを検証する。
+func TestSniper_ExitOrderNeverAttachesIfDoneOrLoopsCancelReplace(t *testing.T) {
+	detail := symbol.Symbol{Code: "9434", PriceRangeGroup: symbol.PRICE_RANGE_GROUP_TSE_STANDARD}
+	strat := &ControllableStrategy{}
+	s := NewSniper("sniper-c5", detail, strat, &strategy.TouchTTLPolicy{TTL: time.Second}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("9434", detail, []*Sniper{s}, nil)
+
+	// 200株ロング保有中
+	nest.positions.ApplyExecution(s.ID, "9434", order.Execution{
+		ID:    "hold-c5-1",
+		Price: 2000,
+		Qty:   200,
+	}, order.ACTION_BUY, nil, nil)
+
+	// 戦略が 100株への縮小（指値 2020 返済売り）を返しつつ HasIfDone: true (ExitPrice: 2100) もセットしていたケース
+	target := strategy.TargetPosition{
+		Qty:           100,
+		Price:         2020,
+		OrderType:     order.ORDER_TYPE_LIMIT,
+		Reason:        "ScaleOutHalf",
+		HasIfDone:     true,
+		ExitPrice:     2100,
+		ExitOrderType: order.ORDER_TYPE_LIMIT,
+		ExitReason:    "TP",
+	}
+
+	now := time.Now()
+	tk := tick.Tick{Symbol: "9434", Price: 2015, CurrentPriceTime: now}
+	b1 := nest.ReconcileTarget(s.ID, tk, target, s.Exchange, s.MarginTradeType, s.AccountType, s.ExecutionPolicy)
+	ob1, ok := b1.(OrderBullet)
+	if !ok {
+		t.Fatalf("expected OrderBullet on 1st tick, got %T (%+v)", b1, b1)
+	}
+	if ob1.Order.CashMargin != order.CASH_MARGIN_MARGIN_EXIT {
+		t.Fatalf("expected CASH_MARGIN_MARGIN_EXIT, got %v", ob1.Order.CashMargin)
+	}
+	if ob1.Order.IfDone != nil {
+		t.Fatalf("expected exit order NEVER to carry IfDone child order, got %+v", ob1.Order.IfDone)
+	}
+	if ob1.Order.OrderPrice != 2020 {
+		t.Fatalf("expected exit order price 2020, got %f", ob1.Order.OrderPrice)
+	}
+
+	// 取引所で受付完了した状態を模擬し、次Tickで同一ターゲットを再評価 -> CancelBullet が発火せず nil（維持）となること
+	nest.AddOrder(s.ID, ob1.Order)
+	nest.UpdateOrderID(s.ID, ob1.Order, "server-exit-c5")
+
+	b2 := nest.ReconcileTarget(s.ID, tick.Tick{Symbol: "9434", Price: 2016, CurrentPriceTime: now.Add(time.Second)}, target, s.Exchange, s.MarginTradeType, s.AccountType, s.ExecutionPolicy)
+	if b2 != nil {
+		t.Fatalf("expected nil bullet on 2nd tick (no cancel-replace loop), got %T (%+v)", b2, b2)
+	}
+}
+
+// レビュー指摘 #5 回帰テスト:
+// 1) 既存指値エントリー注文がある状態で成行エントリー (Price=0, ORDER_TYPE_MARKET) に切り替えた場合、
+//    HOLD 扱いにならず既存指値のキャンセルが発火すること。
+// 2) 返済ターゲットで OrderType=0, Price=0 が省略された場合、ORDER_TYPE_MARKET に正規化されること。
+func TestSniper_LimitToMarketEntrySwitchAndExitDefaultMarketType(t *testing.T) {
+	detail := symbol.Symbol{Code: "9434", PriceRangeGroup: symbol.PRICE_RANGE_GROUP_TSE_STANDARD}
+	s := NewSniper("sniper-r5", detail, &ControllableStrategy{}, &strategy.TouchTTLPolicy{TTL: time.Second}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("9434", detail, []*Sniper{s}, nil)
+	now := time.Now()
+
+	// 1. 既存の指値買いエントリー注文を登録
+	limitEntry := order.NewOrder("server-lim-entry", "9434", order.ACTION_BUY, 2000, 100,
+		order.WithType(order.ORDER_TYPE_LIMIT),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_ENTRY),
+	)
+	limitEntry.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+	nest.AddOrder(s.ID, limitEntry)
+
+	// 戦略が成行買いエントリーへ切り替え
+	mktTarget := strategy.TargetPosition{
+		Qty:       100,
+		Price:     0,
+		OrderType: order.ORDER_TYPE_MARKET,
+		Reason:    "BreakoutMarket",
+	}
+	b := nest.ReconcileTarget(s.ID, tick.Tick{Symbol: "9434", Price: 2005, CurrentPriceTime: now}, mktTarget, s.Exchange, s.MarginTradeType, s.AccountType, s.ExecutionPolicy)
+	cb, ok := b.(CancelBullet)
+	if !ok || cb.OrderID != "server-lim-entry" {
+		t.Fatalf("expected CancelBullet for server-lim-entry when switching from LIMIT to MARKET, got %T (%+v)", b, b)
+	}
+
+	// 2. 保有建玉に対して OrderType=0, Price=0 の返済ターゲットを渡すと ORDER_TYPE_MARKET に正規化されること
+	nest2 := NewSniperNest("9434", detail, []*Sniper{s}, nil)
+	nest2.positions.ApplyExecution(s.ID, "9434", order.Execution{
+		ID:    "hold-r5-1",
+		Price: 2000,
+		Qty:   100,
+	}, order.ACTION_BUY, nil, nil)
+
+	exitBullet := nest2.ReconcileTarget(s.ID, tick.Tick{Symbol: "9434", Price: 2010, CurrentPriceTime: now}, strategy.TargetPosition{
+		Qty:    0,
+		Reason: "OmittedOrderTypeExit",
+	}, s.Exchange, s.MarginTradeType, s.AccountType, s.ExecutionPolicy)
+	ob, ok := exitBullet.(OrderBullet)
+	if !ok {
+		t.Fatalf("expected OrderBullet for exit, got %T (%+v)", exitBullet, exitBullet)
+	}
+	if ob.Order.Type != order.ORDER_TYPE_MARKET {
+		t.Fatalf("expected omitted OrderType on zero-price exit to normalize to ORDER_TYPE_MARKET, got %v", ob.Order.Type)
+	}
+}
+
 func TestSniper_MatchPositionsToClose(t *testing.T) {
 	detail := symbol.Symbol{Code: "9434"}
 	nest := NewSniperNest("9434", detail, nil, nil)

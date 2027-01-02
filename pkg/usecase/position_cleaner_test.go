@@ -72,8 +72,9 @@ func TestPositionCleaner_CleanAllPositions(t *testing.T) {
 	o1.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
 
 	o2 := order.NewOrder("local-2", "7203", order.ACTION_BUY, 2000, 100)
-	// local-2 is pending (has not been sent to API yet)
-	// o2.InternalState defaults to STATE_PREPARING, status defaults to ORDER_STATUS_WAITING
+	// local-2 is pending (has not been sent to API yet, may be sitting in OrderDispatcher queue)
+	// Attach an unsent IfDone child template to ensure child templates do NOT invoke gateway.CancelOrder
+	o2.IfDone = order.NewOrder("local-2-ifd-child", "7203", order.ACTION_SELL, 2050, 100)
 
 	target := &mockCleanableTarget{
 		symbolCode:   "7203",
@@ -112,16 +113,17 @@ func TestPositionCleaner_CleanAllPositions(t *testing.T) {
 		t.Errorf("expected o2 internal state to transition to STATE_CLOSED, got %v", o2.InternalState())
 	}
 
-	// - gateway.CancelOrder should be called for o1
-	if len(gateway.cancelCalledWith) != 1 || gateway.cancelCalledWith[0] != "order-1" {
-		t.Errorf("expected gateway.CancelOrder to be called once with 'order-1', got %v", gateway.cancelCalledWith)
+	// - gateway.CancelOrder should be called for o1 AND root pending order o2 (to purge OrderDispatcher queue),
+	//   but NOT for unsent child template o2.IfDone
+	if len(gateway.cancelCalledWith) != 2 || gateway.cancelCalledWith[0] != "order-1" || gateway.cancelCalledWith[1] != "local-2" {
+		t.Errorf("expected gateway.CancelOrder to be called with ['order-1', 'local-2'], got %v", gateway.cancelCalledWith)
 	}
 
-	// - Calling CleanAllPositions a second time (e.g. ForceExit followed by Shutdown) should not re-cancel CANCEL_SENT orders
+	// - Calling CleanAllPositions a second time (e.g. ForceExit followed by Shutdown) should not re-cancel orders
 	if err := cleaner.CleanAllPositions(context.Background()); err != nil {
 		t.Fatalf("second CleanAllPositions failed: %v", err)
 	}
-	if len(gateway.cancelCalledWith) != 1 {
+	if len(gateway.cancelCalledWith) != 2 {
 		t.Errorf("expected no duplicate CancelOrder calls on second CleanAllPositions, got %v", gateway.cancelCalledWith)
 	}
 }
@@ -382,5 +384,190 @@ func TestPositionCleaner_CleanAllPositions_UpdatesRealSniperNestOrderStates(t *t
 	}
 	if o2 := byID["local-ord-2"]; o2 == nil || !o2.IsCanceled() || o2.InternalState() != order.STATE_CLOSED {
 		t.Fatalf("expected local-ord-2 in domain to be CANCELED/CLOSED, got %+v", o2)
+	}
+}
+
+type forceExitPnLMockGateway struct {
+	mockGateway
+	ordersReport order.Orders
+}
+
+func (g *forceExitPnLMockGateway) SendOrder(ctx context.Context, input order.SendOrderInput) (*order.Order, error) {
+	cp := input.Order.Clone()
+	cp.ID = "server-force-exit-1"
+	g.sentOrders = append(g.sentOrders, cp)
+
+	filled := cp.Clone()
+	filled.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+	filled.CumQty = cp.OrderQty
+	filled.AddExecution(order.Execution{
+		ID:            "E_FORCE_EXIT_FILL_1",
+		Price:         2050,
+		Qty:           cp.OrderQty,
+		ExecutionTime: cp.CreatedAt,
+	})
+	g.ordersReport = order.Orders{Orders: []order.Order{*filled}}
+	return cp, nil
+}
+
+func (g *forceExitPnLMockGateway) GetOrders(ctx context.Context) (order.Orders, error) {
+	return g.ordersReport, nil
+}
+
+// C-4 回帰テスト: 15:23 強制撤退 / シャットダウン時の PositionCleaner.CleanAllPositions が
+// SniperNest 正規ルート経由で強制決済注文を追跡・約定同期し、実現損益・勝敗数が計上されることを検証する。
+func TestPositionCleaner_CleanAllPositions_RecordsRealizedPnLViaSniperNest(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	s := sniper.NewSniper("trend_7203", sym, sniper.NewInstructionStrategy(), &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := sniper.NewSniperNest("7203", sym, []*sniper.Sniper{s}, nil)
+	op := sniper.NewDefaultOperation("op-7203", nest)
+
+	// エントリー約定済みの建玉 (100株 @ 2000円 買い) をセットアップ
+	entryOrd := order.NewOrder("server-entry-1", "7203", order.ACTION_BUY, 2000, 100)
+	entryOrd.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+	nest.AddOrder("trend_7203", entryOrd)
+	nest.UpdateOrders(order.Orders{
+		Orders: []order.Order{
+			{
+				ID:         "server-entry-1",
+				Symbol:     "7203",
+				Action:     order.ACTION_BUY,
+				OrderQty:   100,
+				CumQty:     100,
+				CashMargin: order.CASH_MARGIN_MARGIN_ENTRY,
+				Executions: []order.Execution{
+					{ID: "HOLD_ENTRY_1", Price: 2000, Qty: 100},
+				},
+			},
+		},
+	})
+
+	gw := &forceExitPnLMockGateway{
+		mockGateway: mockGateway{
+			positionsQueue: [][]position.Position{
+				{
+					{
+						ExecutionID: "HOLD_ENTRY_1",
+						Symbol:      "7203",
+						Exchange:    order.EXCHANGE_TOSHO,
+						Action:      order.ACTION_BUY,
+						TradeType:   order.TRADE_TYPE_GENERAL_DAY,
+						AccountType: order.ACCOUNT_SPECIAL,
+						LeavesQty:   100,
+						HoldQty:     0,
+						Price:       2000,
+					},
+				},
+				{}, // 2回目の確認で決済完了
+			},
+		},
+	}
+
+	cleaner := NewPositionCleaner([]CleanableTarget{op}, gw)
+	cleaner.cancelWait = 0
+	cleaner.retryWait = 0
+	cleaner.orderInterval = 0
+
+	if err := cleaner.CleanAllPositions(context.Background()); err != nil {
+		t.Fatalf("CleanAllPositions failed: %v", err)
+	}
+
+	perf := op.GetPerformance("trend_7203")
+	if perf.Trades != 1 || perf.Wins != 1 || perf.RealizedPnL != 5000 {
+		t.Fatalf("expected ForceExit PnL to be recorded (Trades=1, Wins=1, RealizedPnL=5000), got %+v", perf)
+	}
+	if hold := nest.HoldQty("trend_7203"); hold != 0 {
+		t.Fatalf("expected HoldQty 0 after ForceExit sync, got %f", hold)
+	}
+}
+
+type residualExchangeMockGateway struct {
+	mockGateway
+	ifdDisabled  bool
+	ordersReport order.Orders
+}
+
+func (g *residualExchangeMockGateway) DisableIFDEmulation() {
+	g.ifdDisabled = true
+}
+
+func (g *residualExchangeMockGateway) GetOrders(ctx context.Context) (order.Orders, error) {
+	return g.ordersReport, nil
+}
+
+// レビュー指摘 #1 & #4 回帰テスト:
+// CleanAllPositions が IFD エミュレーションを無効化し、取引所にすり抜けた未完了注文をキャンセルし、
+// さらに強制決済発注を行わずとも既存決済注文の約定を終了前に同期して PnL を計上することを検証する。
+func TestPositionCleaner_CleanAllPositions_DisablesIFDCancelsExchangeOrdersAndSyncsPreExistingExit(t *testing.T) {
+	sym := symbol.Symbol{Code: "7203"}
+	s := sniper.NewSniper("trend_7203", sym, sniper.NewInstructionStrategy(), &strategy.NoopPolicy{}, order.EXCHANGE_TOSHO, nil)
+	nest := sniper.NewSniperNest("7203", sym, []*sniper.Sniper{s}, nil)
+	op := sniper.NewDefaultOperation("op-7203", nest)
+
+	// エントリー済み建玉 (100株 @ 2000円) と、撤退前から板に出ていた決済注文が既に約定済みの状態を作る
+	entryOrd := order.NewOrder("entry-1", "7203", order.ACTION_BUY, 2000, 100)
+	entryOrd.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+	nest.AddOrder("trend_7203", entryOrd)
+	nest.UpdateOrders(order.Orders{
+		Orders: []order.Order{
+			{
+				ID:         "entry-1",
+				Symbol:     "7203",
+				Action:     order.ACTION_BUY,
+				OrderQty:   100,
+				CumQty:     100,
+				CashMargin: order.CASH_MARGIN_MARGIN_ENTRY,
+				Executions: []order.Execution{{ID: "HOLD_1", Price: 2000, Qty: 100}},
+			},
+		},
+	})
+
+	preExit := order.NewOrder("pre-exit-1", "7203", order.ACTION_SELL, 2030, 100,
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+		order.WithRequest(&order.OrderRequest{
+			ClosePositions: []order.ClosePosition{{HoldID: "HOLD_1", Qty: 100}},
+		}),
+	)
+	preExit.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+	nest.AddOrder("trend_7203", preExit)
+
+	// 取引所側には (1) 既に約定完了した pre-exit-1 と、(2) ドメイン未把握のすり抜け注文 leaked-entry-99 がある
+	filledPreExit := preExit.Clone()
+	filledPreExit.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+	filledPreExit.CumQty = 100
+	filledPreExit.AddExecution(order.Execution{ID: "EXEC_PRE_EXIT_1", Price: 2030, Qty: 100})
+
+	leakedOrd := order.NewOrder("leaked-entry-99", "7203", order.ACTION_BUY, 1980, 100)
+	leakedOrd.BypassTransition(order.ORDER_STATUS_IN_PROGRESS, order.STATE_ACTIVE)
+
+	gw := &residualExchangeMockGateway{
+		ordersReport: order.Orders{Orders: []order.Order{*filledPreExit, *leakedOrd}},
+	}
+
+	cleaner := NewPositionCleaner([]CleanableTarget{op}, gw)
+	cleaner.cancelWait = 0
+	cleaner.retryWait = 0
+	cleaner.orderInterval = 0
+
+	if err := cleaner.CleanAllPositions(context.Background()); err != nil {
+		t.Fatalf("CleanAllPositions failed: %v", err)
+	}
+
+	if !gw.ifdDisabled {
+		t.Error("expected DisableIFDEmulation to be called at start of CleanAllPositions")
+	}
+	foundLeakedCancel := false
+	for _, id := range gw.cancelCalledWith {
+		if id == "leaked-entry-99" {
+			foundLeakedCancel = true
+			break
+		}
+	}
+	if !foundLeakedCancel {
+		t.Errorf("expected leaked exchange order 'leaked-entry-99' to be canceled, got %v", gw.cancelCalledWith)
+	}
+	perf := op.GetPerformance("trend_7203")
+	if perf.Trades != 1 || perf.RealizedPnL != 3000 {
+		t.Errorf("expected pre-existing exit fill to be synced unconditionally (Trades=1, PnL=3000), got %+v", perf)
 	}
 }
