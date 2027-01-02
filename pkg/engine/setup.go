@@ -41,12 +41,26 @@ func BuildEngine(ctx context.Context, cfg *config.AppConfig, targets []portfolio
 	// 3. ドメイン層（スナイパー）の配備（DataPoolはGatewayから直接もらう！）
 	snipers, cleanups, err := deploySnipers(watchList, gateway.DataPool())
 	if err != nil {
+		if closer, ok := gateway.(interface{ Close() }); ok {
+			closer.Close()
+		}
 		return nil, fmt.Errorf("スナイパーの配備に失敗: %w", err)
 	}
 	// Gateway が内部に保持する CSVLogger 等もシャットダウン完了時に確実にフラッシュ・クローズする
 	if closer, ok := gateway.(interface{ Close() }); ok {
 		cleanups = append(cleanups, closer.Close)
 	}
+	// BuildEngine の後続処理が失敗した場合に、確保済みの AsyncWriter / ファイルディスクリプタ等を確実に解放する
+	buildSucceeded := false
+	defer func() {
+		if !buildSucceeded {
+			for _, cleanup := range cleanups {
+				if cleanup != nil {
+					cleanup()
+				}
+			}
+		}
+	}()
 
 	// 4. 作戦（Operation）の構築
 	operations := BuildOperationsFromConfigs(gateway.DataPool(), snipers, opTargets, nil)
@@ -91,6 +105,7 @@ func BuildEngine(ctx context.Context, cfg *config.AppConfig, targets []portfolio
 	handler := usecase.NewUseCaseHandler(systemUC, tradeUC)
 
 	// 5. エンジンの完成
+	buildSucceeded = true
 	return NewEngine(handler, cleanups...), nil
 }
 
@@ -343,9 +358,18 @@ func deploySnipers(watchList []symbol.WatchTarget, dataPool tick.DataPool) ([]*s
 		return nil, nil, fmt.Errorf("ログディレクトリの作成に失敗: %w", err)
 	}
 
+	runCleanups := func() {
+		for _, fn := range cleanups {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+
 	for _, t := range watchList {
 		factory, err := strategy.GetFactory(t.StrategyName)
 		if err != nil {
+			runCleanups()
 			return nil, nil, fmt.Errorf("戦略 '%s' が見つかりません: %w", t.StrategyName, err)
 		}
 
@@ -356,6 +380,7 @@ func deploySnipers(watchList []symbol.WatchTarget, dataPool tick.DataPool) ([]*s
 		logPath := filepath.Join(logDir, fmt.Sprintf("%s_%s.jsonl", t.Detail.Code, t.StrategyName))
 		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
+			runCleanups()
 			return nil, nil, fmt.Errorf("取引ログファイル (%s) の作成に失敗しました: %w", logPath, err)
 		}
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 )
 
 type RegisterSymbolsItem struct {
@@ -83,7 +84,7 @@ func (c *KabuClient) GetSymbol(symbol string, exchange ExchageType) (*SymbolSucc
 }
 
 func (c *KabuClient) GetSymbolContext(ctx context.Context, symbol string, exchange ExchageType) (*SymbolSuccess, error) {
-	endpoint := fmt.Sprintf("/symbol/%s@%d", symbol, exchange)
+	endpoint := fmt.Sprintf("/symbol/%s@%d", url.PathEscape(symbol), exchange)
 	resp, err := c.doRequest(ctx, "GET", endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("銘柄情報取得API通信エラー: %w", err)

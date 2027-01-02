@@ -25,6 +25,19 @@ type AsyncWriter struct {
 	closeOnce  sync.Once
 	flushReq   chan chan struct{}
 	dropped    atomic.Uint64
+	lastErrMu  sync.Mutex
+	lastErr    error
+}
+
+func (aw *AsyncWriter) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	aw.lastErrMu.Lock()
+	if aw.lastErr == nil {
+		aw.lastErr = err
+	}
+	aw.lastErrMu.Unlock()
 }
 
 // NewAsyncWriter は指定されたバッファサイズで非同期Writerを生成します。
@@ -84,18 +97,23 @@ func (aw *AsyncWriter) worker() {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 
+	flushAndClose := func() {
+		aw.recordErr(bw.Flush())
+		if closer, ok := aw.underlying.(io.Closer); ok {
+			aw.recordErr(closer.Close())
+		}
+	}
+
 	for {
 		select {
 		case data, ok := <-aw.queue:
 			if !ok {
 				// キューがクローズされた場合は残りを全て吐き出して終了
-				_ = bw.Flush()
-				if closer, ok := aw.underlying.(io.Closer); ok {
-					_ = closer.Close()
-				}
+				flushAndClose()
 				return
 			}
-			_, _ = bw.Write(data)
+			_, err := bw.Write(data)
+			aw.recordErr(err)
 
 			// キュー内にまだデータがあれば一気に書き出す（ドレイン処理）
 			draining := true
@@ -103,20 +121,18 @@ func (aw *AsyncWriter) worker() {
 				select {
 				case nextData, ok := <-aw.queue:
 					if !ok {
-						_ = bw.Flush()
-						if closer, ok := aw.underlying.(io.Closer); ok {
-							_ = closer.Close()
-						}
+						flushAndClose()
 						return
 					}
-					_, _ = bw.Write(nextData)
+					_, err := bw.Write(nextData)
+					aw.recordErr(err)
 				default:
 					draining = false
 				}
 			}
 
 		case <-ticker.C:
-			_ = bw.Flush()
+			aw.recordErr(bw.Flush())
 
 		case resp := <-aw.flushReq:
 			// キューに残っているデータを全てbwに書き出してからFlushする
@@ -125,19 +141,17 @@ func (aw *AsyncWriter) worker() {
 				select {
 				case nextData, ok := <-aw.queue:
 					if !ok {
-						_ = bw.Flush()
-						if closer, ok := aw.underlying.(io.Closer); ok {
-							_ = closer.Close()
-						}
+						flushAndClose()
 						close(resp)
 						return
 					}
-					_, _ = bw.Write(nextData)
+					_, err := bw.Write(nextData)
+					aw.recordErr(err)
 				default:
 					draining = false
 				}
 			}
-			_ = bw.Flush()
+			aw.recordErr(bw.Flush())
 			close(resp)
 		}
 	}
@@ -170,7 +184,6 @@ func (aw *AsyncWriter) Flush() error {
 // Close はキューを閉じ、残存するすべてのログデータをディスクへフラッシュした後に終了します。
 // 下流のWriterがio.Closerを実装している場合はそのClose()も呼び出します。
 func (aw *AsyncWriter) Close() error {
-	var err error
 	aw.closeOnce.Do(func() {
 		aw.mu.Lock()
 		aw.closed = true
@@ -178,5 +191,7 @@ func (aw *AsyncWriter) Close() error {
 		aw.mu.Unlock()
 		<-aw.done
 	})
-	return err
+	aw.lastErrMu.Lock()
+	defer aw.lastErrMu.Unlock()
+	return aw.lastErr
 }

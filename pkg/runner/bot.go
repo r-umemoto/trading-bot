@@ -62,12 +62,17 @@ func RunBot() error {
 	}
 
 	// 5. 実行！（ここでブロックされ、Engineの内部ですべてが回る）
-	if err := e.Run(ctx); err != nil {
-		return fmt.Errorf("システム異常終了: %w", err)
+	runErr := e.Run(ctx)
+
+	// 6. 起動完了後に終了した場合は、シャットダウン時の一部エラー（銘柄登録解除失敗等）があっても
+	//    当日の取引成績レポートの表示および保存を確実に実行する。
+	if e.HasStarted() {
+		e.PrintReport(true)
 	}
 
-	// 6. 終了時に成績を表示（CSV出力も有効化）
-	e.PrintReport(true)
+	if runErr != nil {
+		return fmt.Errorf("システム異常終了: %w", runErr)
+	}
 
 	return nil
 }

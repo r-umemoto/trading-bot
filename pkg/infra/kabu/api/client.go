@@ -186,7 +186,7 @@ func (c *KabuClient) DecodeResponse(resp *http.Response, out interface{}) error 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 		var errResp struct {
 			Code    int    `json:"Code"`
