@@ -1085,13 +1085,20 @@ func (n *SniperNest) ReconcileTarget(
 		desiredPrice = effectiveTarget.Price
 		desiredOrderType = effectiveTarget.OrderType
 		desiredReason = effectiveTarget.Reason
+		// 戦略が手仕舞い時に OrderType を省略（Price=0, OrderType=0）した場合は成行返済へ正規化し、
+		// 本番 API での「注文種別が不正です」拒絶やバックテストでの0円指値約定との乖離を防ぐ。
+		if desiredOrderType == 0 && desiredPrice == 0 {
+			desiredOrderType = order.ORDER_TYPE_MARKET
+		}
 	} else {
 		desiredPrice = effectiveTarget.Price
 		desiredOrderType = effectiveTarget.OrderType
 		desiredReason = effectiveTarget.Reason
 		// 既存のエントリー注文があり、かつターゲット価格が 0 (HOLDなど) の場合は、
 		// 既存注文の価格とタイプを引き継ぐことで、不要なキャンセルを防ぐ。
-		if matchingOrder != nil && matchingOrder.CashMargin == order.CASH_MARGIN_MARGIN_ENTRY && effectiveTarget.Price == 0 {
+		// ただし明示的な成行エントリー（ORDER_TYPE_MARKET）への切替時は引き継がない。
+		if matchingOrder != nil && matchingOrder.CashMargin == order.CASH_MARGIN_MARGIN_ENTRY &&
+			effectiveTarget.Price == 0 && effectiveTarget.OrderType != order.ORDER_TYPE_MARKET {
 			desiredPrice = matchingOrder.OrderPrice
 			desiredOrderType = matchingOrder.Type
 		}
@@ -1120,6 +1127,7 @@ func (n *SniperNest) ReconcileTarget(
 		}
 
 		isIdentical := matchingOrder.Action == action &&
+			matchingOrder.Type == desiredSignal.OrderType &&
 			matchingOrder.OrderQty == desiredSignal.Quantity &&
 			(matchingOrder.OrderPrice == desiredSignal.Price || (math.IsNaN(matchingOrder.OrderPrice) && math.IsNaN(desiredSignal.Price))) &&
 			matchingOrder.CashMargin == cashMargin
@@ -1145,6 +1153,7 @@ func (n *SniperNest) ReconcileTarget(
 
 	if matchingOrder != nil {
 		isIdentical := matchingOrder.Action == action &&
+			matchingOrder.Type == desiredSignal.OrderType &&
 			matchingOrder.OrderQty == desiredSignal.Quantity &&
 			(matchingOrder.OrderPrice == desiredSignal.Price || (math.IsNaN(matchingOrder.OrderPrice) && math.IsNaN(desiredSignal.Price))) &&
 			matchingOrder.CashMargin == cashMargin

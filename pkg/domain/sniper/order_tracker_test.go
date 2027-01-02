@@ -753,6 +753,23 @@ func TestOrderTracker_Update_MultiLotPartialFillExit_AppliesAllExecutions(t *tes
 	if perf.RealizedPnL != 6000 {
 		t.Fatalf("expected RealizedPnL 6000 (+3000 on H1 + +3000 on H2), got %f", perf.RealizedPnL)
 	}
+
+	// レビュー指摘 #3: 既に全指定数量を消し込み済みの注文に対して万一再呼び出しが起きても、
+	// 無制限 FIFO に落下して H1_ORPHAN の残り 100株を誤消去しないこと。
+	pt := sniper.NewPositionTracker(nil)
+	pt.ApplyExecution("s1", "7203", order.Execution{ID: "H_PART", Price: 2000, Qty: 200}, order.ACTION_BUY, nil, nil)
+	exitReq := order.NewOrder("ord-exhaust", "7203", order.ACTION_SELL, 0, 100,
+		order.WithType(order.ORDER_TYPE_MARKET),
+		order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+		order.WithRequest(&order.OrderRequest{
+			ClosePositions: []order.ClosePosition{{HoldID: "H_PART", Qty: 100}},
+		}),
+	)
+	pt.ApplyExecution("s1", "7203", order.Execution{ID: "EX_1", Price: 2010, Qty: 100}, order.ACTION_SELL, exitReq, nil)
+	pt.ApplyExecution("s1", "7203", order.Execution{ID: "EX_2_DUP", Price: 2010, Qty: 100}, order.ACTION_SELL, exitReq, nil)
+	if got := pt.HoldQty(); got != 100 {
+		t.Fatalf("expected remaining 100 shares of H_PART not to be wiped by FIFO fallback, got %f", got)
+	}
 }
 
 

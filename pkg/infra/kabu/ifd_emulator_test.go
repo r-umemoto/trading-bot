@@ -309,3 +309,78 @@ func TestOrderDispatcher_FailedJobAllowsImmediateRetryAndCapsPriorityBoost(t *te
 		t.Fatalf("expected Entry(10) last, got %+v", third)
 	}
 }
+
+// レビュー指摘 #1: Disable() 呼び出し後は未発火親注文の追跡がクリアされ、
+// 親約定が届いても IFD 子注文が新規発火しないことを検証する。
+func TestIFDEmulator_DisableStopsFutureFires(t *testing.T) {
+	var sentCount atomic.Int32
+	mockClient := &MockKabuClient{
+		SendOrderFunc: func(req api.OrderRequest) (*api.OrderResponse, error) {
+			sentCount.Add(1)
+			return &api.OrderResponse{OrderId: "should-not-fire"}, nil
+		},
+	}
+
+	gateway := NewMarketGateway(nil, nil)
+	gateway.client = mockClient
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gateway.dispatcher.Start(ctx)
+
+	gateway.ifd.RegisterParent("parent-before-disable", order.NewOrder("child-tpl", "7203", order.ACTION_SELL, 2050, 100))
+	gateway.DisableIFDEmulation()
+
+	// Disable 後の新規登録も無視されること
+	gateway.ifd.RegisterParent("parent-after-disable", order.NewOrder("child-tpl-2", "7203", order.ACTION_SELL, 2060, 100))
+
+	filled := order.NewOrder("parent-before-disable", "7203", order.ACTION_BUY, 2000, 100)
+	filled.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+	filled.AddExecution(order.Execution{ID: "exec-after-disable", Price: 2000, Qty: 100})
+
+	gateway.checkAndFireIFD(ctx, order.Orders{Orders: []order.Order{*filled}})
+	time.Sleep(50 * time.Millisecond)
+
+	if got := sentCount.Load(); got != 0 {
+		t.Fatalf("expected 0 IFD child orders after DisableIFDEmulation, got %d", got)
+	}
+}
+
+// レビュー指摘 #2: 取引所の確定拒絶 (HTTP 400 KabuAPIError 等) 時は 60秒リトライせず即座に打ち切ることを検証する。
+func TestIFDEmulator_StopsRetryingOnTerminalRejectError(t *testing.T) {
+	var attempts atomic.Int32
+	mockClient := &MockKabuClient{
+		SendOrderFunc: func(req api.OrderRequest) (*api.OrderResponse, error) {
+			attempts.Add(1)
+			return nil, &api.KabuAPIError{
+				StatusCode: 400,
+				Code:       1009001,
+				Message:    "建玉が選択されていません。",
+			}
+		},
+	}
+
+	gateway := NewMarketGateway(nil, nil)
+	gateway.client = mockClient
+	gateway.dispatcher.minInterval = 1 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gateway.dispatcher.Start(ctx)
+
+	gateway.ifd.RegisterParent("parent-rej", order.NewOrder("child-tpl", "7203", order.ACTION_SELL, 2050, 100))
+
+	filled := order.NewOrder("parent-rej", "7203", order.ACTION_BUY, 2000, 100)
+	filled.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
+	filled.AddExecution(order.Execution{ID: "exec-rej-1", Price: 2000, Qty: 100})
+	report := order.Orders{Orders: []order.Order{*filled}}
+
+	// 3回ポーリングしても確定拒絶により 1回目の試行のみで打ち切られること
+	for i := 0; i < 3; i++ {
+		gateway.checkAndFireIFD(ctx, report)
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 attempt on terminal 400 RejectError, got %d", got)
+	}
+}

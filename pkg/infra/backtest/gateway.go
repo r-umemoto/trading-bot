@@ -148,6 +148,12 @@ func (g *SyncBacktestGateway) DataPool() tick.DataPool {
 
 func (g *SyncBacktestGateway) SendOrder(ctx context.Context, input order.SendOrderInput) (*order.Order, error) {
 	ord := input.Order
+	if ord == nil {
+		return nil, fmt.Errorf("order is nil")
+	}
+	if ord.Type != order.ORDER_TYPE_MARKET && ord.Type != order.ORDER_TYPE_LIMIT {
+		return nil, fmt.Errorf("注文種別が不正です (OrderType: %d)", ord.Type)
+	}
 
 	// 信用返済または決済順序が指定されている場合は返済注文と判定
 	isExit := ord.CashMargin == order.CASH_MARGIN_MARGIN_EXIT ||

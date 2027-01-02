@@ -208,6 +208,11 @@ func (pt *PositionTracker) reducePositions(
 				})
 			}
 		}
+		if len(effectiveClosePositions) == 0 {
+			// この注文が指定した全 HoldID の数量は既に消し込み済みのため、
+			// 空スライスを渡して Positions.Reduce の無制限 FIFO 分岐へ落下するのを防ぐ。
+			return
+		}
 	}
 
 	// Domain Logic Delegation (FIFO matching and reduction)

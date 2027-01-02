@@ -713,6 +713,11 @@ func (m *MarketGateway) checkAndFireIFD(ctx context.Context, ords order.Orders) 
 	m.ensureIFD().CheckAndFire(ctx, ords, m.dispatcher)
 }
 
+// DisableIFDEmulation は強制撤退・シャットダウン時に未発火の IFD 子注文自動発火を停止します。
+func (m *MarketGateway) DisableIFDEmulation() {
+	m.ensureIFD().Disable()
+}
+
 // ensureDispatcherStarted は Listen() 呼び出し前（例: 起動時 CleanupOnStartup）に
 // SendOrder / CancelOrder が呼ばれた場合でもデッドロックしないよう、未起動の dispatcher を安全に起動します。
 func (m *MarketGateway) ensureDispatcherStarted() {

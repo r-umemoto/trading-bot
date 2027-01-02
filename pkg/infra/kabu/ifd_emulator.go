@@ -2,6 +2,7 @@ package kabu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ type IFDEmulator struct {
 	retryTTL       time.Duration
 	childRetainTTL time.Duration
 	nowFunc        func() time.Time
+	disabled       bool
 }
 
 // NewIFDEmulator は新しい IFDEmulator を初期化して返します。
@@ -55,6 +57,19 @@ func (e *IFDEmulator) now() time.Time {
 	return time.Now()
 }
 
+// Disable は強制撤退・シャットダウン開始時に新規の IFD 子注文自動発火を永続停止し、
+// 未発火の親注文追跡（tracker）を即座にクリアします。
+// 既に発火済みの子注文メタ情報復元と TTL 解放は継続されます。
+func (e *IFDEmulator) Disable() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.disabled = true
+	clear(e.tracker)
+	e.mu.Unlock()
+}
+
 // RegisterParent は取引所で受付確定した親注文IDと決済子注文テンプレートをアトミックに登録します。
 // SendOrderRaw の API 受付成功直後に呼び出すことで、呼び出し元 Context のキャンセル競合による登録漏れを防ぎます。
 func (e *IFDEmulator) RegisterParent(parentOrderID string, childTemplate *order.Order) {
@@ -63,11 +78,14 @@ func (e *IFDEmulator) RegisterParent(parentOrderID string, childTemplate *order.
 	}
 	cloned := childTemplate.Clone()
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.disabled {
+		return
+	}
 	if e.tracker == nil {
 		e.tracker = make(map[string]*order.Order)
 	}
 	e.tracker[parentOrderID] = cloned
-	e.mu.Unlock()
 }
 
 // RestoreChildMetadata は /orders から構築したドメイン注文に対して、
@@ -135,7 +153,7 @@ func (e *IFDEmulator) CheckAndFire(ctx context.Context, ords order.Orders, dispa
 		}
 
 		childTemplate, tracked := e.tracker[ord.ID]
-		if !tracked || childTemplate == nil {
+		if !tracked || childTemplate == nil || e.disabled {
 			continue
 		}
 
@@ -174,6 +192,17 @@ func (e *IFDEmulator) CheckAndFire(ctx context.Context, ords order.Orders, dispa
 				delete(e.inFlightExecutions, eid)
 				failedNow := e.now()
 				if res.Error != nil {
+					if isTerminalIFDError(res.Error) {
+						// ドメイン返済・PositionCleanerによる上書き/重複排除、ディスパッチャ停止、
+						// または取引所確定拒絶時はリトライを打ち切り、古い利確指値の再発火・API連射を防止する。
+						e.firedExecutions[eid] = true
+						delete(e.failedExecAttempts, eid)
+						delete(e.firstFailedAt, eid)
+						e.mu.Unlock()
+						fmt.Printf("🛑 [IFDEmulator] 非一時エラーのため部分決済自動発注のリトライを終了します (Symbol: %s, ExecID: %s): %v\n",
+							c.Symbol, eid, res.Error)
+						return
+					}
 					delete(e.firedExecutions, eid)
 					if e.failedExecAttempts == nil {
 						e.failedExecAttempts = make(map[string]int)
@@ -234,6 +263,16 @@ func (e *IFDEmulator) CheckAndFire(ctx context.Context, ords order.Orders, dispa
 			delete(e.completedChildSeen, childID)
 		}
 	}
+}
+
+func isTerminalIFDError(err error) bool {
+	if errors.Is(err, order.ErrDispatchQueueBypass) ||
+		errors.Is(err, order.ErrOrderSkipped) ||
+		errors.Is(err, ErrDispatcherStopped) {
+		return true
+	}
+	var rejectErr order.RejectError
+	return errors.As(err, &rejectErr) && rejectErr.IsRejected()
 }
 
 func (e *IFDEmulator) isRetryExpiredLocked(execID string, now time.Time, retryTTL time.Duration) bool {
