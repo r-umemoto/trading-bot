@@ -46,14 +46,19 @@ def post_to_x(cloudevent):
             print(f"Warning: Failed to convert event_data to dict: {e}")
 
         # 辞書化できた場合は辞書から抽出、できない場合は元のオブジェクトから抽出
-        # ※ ドキュメント削除イベント（value がなく old_value のみ存在）の場合は誤爆ツイートを防ぐためスキップする
+        # ※ ドキュメント削除イベント（value がなく old_value のみ存在）および
+        #   既存ドキュメント更新イベント（value と old_value の両方が存在）は二重ツイート防止のためスキップする
         daily_report = None
+        is_update_event = False
         if event_dict:
             print(f"event_dict keys: {list(event_dict.keys())}")
-            if "value" in event_dict and event_dict["value"] and "fields" in event_dict["value"]:
+            has_value = bool(event_dict.get("value") and event_dict["value"].get("fields"))
+            has_old = bool(event_dict.get("old_value") and event_dict["old_value"].get("fields"))
+            if has_value:
                 daily_report = event_dict["value"]["fields"]
+                is_update_event = has_old
                 print("Found fields in event_dict['value']")
-            elif "old_value" in event_dict and event_dict["old_value"]:
+            elif event_dict.get("old_value"):
                 print("Document was deleted (only old_value present). Skipping tweet.")
                 return "Deleted document skipped", 200
             else:
@@ -61,10 +66,13 @@ def post_to_x(cloudevent):
         
         if not daily_report:
             # 従来通りのオブジェクトによるアクセス
-            if hasattr(event_data, "value") and event_data.value and event_data.value.fields:
+            has_value = bool(hasattr(event_data, "value") and event_data.value and event_data.value.fields)
+            has_old = bool(hasattr(event_data, "old_value") and event_data.old_value and event_data.old_value.fields)
+            if has_value:
                 daily_report = event_data.value.fields
+                is_update_event = has_old
                 print("Found fields in event_data.value")
-            elif hasattr(event_data, "old_value") and event_data.old_value and event_data.old_value.fields:
+            elif has_old:
                 print("Document was deleted (only old_value present). Skipping tweet.")
                 return "Deleted document skipped", 200
             else:
@@ -157,19 +165,20 @@ def post_to_x(cloudevent):
             print(f"Warning inside PB which_oneof parsing: {e}")
 
         # 4. 万が一上記すべてで取得できない場合の最終フォールバック
+        # Protobuf の oneof 未設定フィールドは 0.0 / 0 / False を返すため、非ゼロ値のみを採用して誤変換を防ぐ
         try:
             if hasattr(value_obj, 'string_value') and value_obj.string_value:
                 return value_obj.string_value
-            if hasattr(value_obj, 'double_value') and value_obj.double_value is not None:
-                return value_obj.double_value
-            if hasattr(value_obj, 'integer_value') and value_obj.integer_value is not None:
-                return value_obj.integer_value
-            if hasattr(value_obj, 'boolean_value') and value_obj.boolean_value is not None:
-                return value_obj.boolean_value
-            if hasattr(value_obj, 'array_value') and value_obj.array_value:
+            if hasattr(value_obj, 'array_value') and getattr(value_obj.array_value, 'values', None):
                 return [parse_value(v) for v in value_obj.array_value.values]
-            if hasattr(value_obj, 'map_value') and value_obj.map_value:
+            if hasattr(value_obj, 'map_value') and getattr(value_obj.map_value, 'fields', None):
                 return parse_map(value_obj.map_value.fields)
+            if hasattr(value_obj, 'double_value') and value_obj.double_value:
+                return value_obj.double_value
+            if hasattr(value_obj, 'integer_value') and value_obj.integer_value:
+                return value_obj.integer_value
+            if hasattr(value_obj, 'boolean_value') and value_obj.boolean_value:
+                return value_obj.boolean_value
         except Exception as e:
             print(f"Warning inside final fallback: {e}")
         return None
@@ -188,7 +197,12 @@ def post_to_x(cloudevent):
         print(f"Successfully deserialized report data: {report_data}")
     except Exception as e:
         print(f"Failed to parse fields: {e}")
-        return f"Parse Error: {e}", 500
+        raise
+
+    # 既存ドキュメントの上書き更新時は二重ツイートを防止する（新規作成イベントのみ投稿）
+    if is_update_event and not report_data.get("force_tweet"):
+        print("Document update event (old_value present). Skipping duplicate tweet.")
+        return "Updated document skipped", 200
 
     # Xへの投稿テキストの生成
     try:
@@ -213,8 +227,10 @@ def post_to_x(cloudevent):
         response = client.create_tweet(text=tweet_text)
         print(f"Successfully tweeted! Tweet ID: {response.data['id']}")
     except Exception as e:
+        # @functions_framework.cloud_event はタプル (msg, 500) を返しても HTTP 200 OK になるため、
+        # 例外を再送出して Eventarc リトライおよびエラー検知を正しく機能させる。
         print(f"Error during tweeting: {e}")
-        return f"Error: {e}", 500
+        raise
 
     return "Successfully tweeted", 200
 
@@ -350,13 +366,9 @@ _JST = datetime.timezone(datetime.timedelta(hours=9))
 
 def resolve_target_week(ref_date):
     """基準日 (date) から対象週の (week_id, week_start_date, week_end_date) を返す。
-    月〜金ならその週の月〜金、土・日なら直前の月〜金を対象とする。
+    その週の月曜〜金曜（土日の場合は直前の月〜金）を対象とする。
     """
-    weekday = ref_date.weekday()  # Mon=0 .. Sun=6
-    if weekday >= 5:
-        monday = ref_date - datetime.timedelta(days=weekday)
-    else:
-        monday = ref_date - datetime.timedelta(days=weekday)
+    monday = ref_date - datetime.timedelta(days=ref_date.weekday())
     friday = monday + datetime.timedelta(days=4)
     iso_year, iso_week, _ = monday.isocalendar()
     week_id = f"{iso_year}-W{iso_week:02d}"
@@ -526,11 +538,32 @@ def weekly_health_report(request):
     db = gcfirestore.Client()
 
     # 重複投稿の事前チェック（dry_run 以外。最終的な排他は create() で原子的に保証する）
+    # もし前回の Cloud Function がタイムアウト・OOM等で "posting" のまま 10分以上放置された場合は
+    # 古いロックを削除して再実行可能にする（永久スタック防止）。
     weekly_doc_ref = db.collection("weekly_reports").document(week_id)
-    if not dry_run and weekly_doc_ref.get().exists:
-        msg = {"status": "skipped", "reason": "already_posted", "week_id": week_id}
-        print(f"Weekly report already posted: {week_id}")
-        return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
+    if not dry_run:
+        existing_snap = weekly_doc_ref.get()
+        if existing_snap.exists:
+            existing_data = existing_snap.to_dict() or {}
+            is_stale_posting = False
+            if existing_data.get("post_status") == "posting":
+                created_raw = existing_data.get("created_at")
+                if isinstance(created_raw, str) and created_raw:
+                    try:
+                        created_dt = datetime.datetime.fromisoformat(created_raw)
+                        if created_dt.tzinfo is None:
+                            created_dt = created_dt.replace(tzinfo=_JST)
+                        if datetime.datetime.now(_JST) - created_dt > datetime.timedelta(minutes=10):
+                            is_stale_posting = True
+                    except ValueError:
+                        pass
+            if is_stale_posting:
+                print(f"Reclaiming stale 'posting' lock for {week_id}")
+                weekly_doc_ref.delete()
+            else:
+                msg = {"status": "skipped", "reason": "already_posted", "week_id": week_id}
+                print(f"Weekly report already posted: {week_id}")
+                return (json.dumps(msg, ensure_ascii=False), 200, {"Content-Type": "application/json"})
 
     # ドキュメントID (YYYY-MM-DD) で範囲クエリすることで date フィールド欠落ドキュメントの取りこぼしを防ぐ
     daily_col = db.collection("daily_reports")

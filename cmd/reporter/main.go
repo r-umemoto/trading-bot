@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -109,8 +111,13 @@ func main() {
 
 	// GCP Project ID & 認証情報（GOOGLE_APPLICATION_CREDENTIALS）の自動解決
 	creds, pid := resolveCredentialsAndProject(*projectID)
+	if pid == "" {
+		slog.Error("❌ GCPプロジェクトIDが未設定です。-project フラグまたは GCP_PROJECT_ID 環境変数を指定してください")
+		os.Exit(1)
+	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
 	// 認証情報の注意喚起ログ
 	if creds == "" {
@@ -178,8 +185,9 @@ func loadAndValidateWeeklyReport(path string) (*WeeklyReport, error) {
 	if wr.TweetText == "" {
 		return nil, fmt.Errorf("weekly report tweet_text is required")
 	}
-	if w := xWeightedLength(wr.TweetText); w > 280 {
-		return nil, fmt.Errorf("weekly report tweet_text exceeds X 280 weight limit (got %d)", w)
+	// Cloud Functions (generate_weekly_tweet) の上限 (275) と統一し、投稿時の末尾切詰めによるハッシュタグ欠落を防ぐ
+	if w := xWeightedLength(wr.TweetText); w > 275 {
+		return nil, fmt.Errorf("weekly report tweet_text exceeds X 275 weight limit (got %d)", w)
 	}
 	wr.ReportType = "weekly"
 	if wr.CreatedAt == "" {
@@ -213,10 +221,15 @@ func runWeeklyReport(path, customProject string, dryRun bool) {
 	}
 
 	creds, pid := resolveCredentialsAndProject(customProject)
+	if pid == "" {
+		slog.Error("❌ GCPプロジェクトIDが未設定です。-project フラグまたは GCP_PROJECT_ID 環境変数を指定してください")
+		os.Exit(1)
+	}
 	if creds == "" {
 		slog.Warn("⚠️ GOOGLE_APPLICATION_CREDENTIALS が設定されていません。Application Default Credentials (ADC) を試行します")
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	client, err := firestore.NewClient(ctx, pid)
 	if err != nil {
 		slog.Error("❌ Firestoreクライアントの作成に失敗しました", slog.Any("error", err))
@@ -270,7 +283,7 @@ func resolveCredentialsAndProject(customProject string) (string, string) {
 		}
 	}
 
-	// 3. プロジェクトIDの解決
+	// 3. プロジェクトIDの解決（ハードコードフォールバックせず明示指定・認証情報からの取得を要求）
 	pid := customProject
 	if pid == "" {
 		pid = os.Getenv("GCP_PROJECT_ID")
@@ -279,9 +292,6 @@ func resolveCredentialsAndProject(customProject string) (string, string) {
 		if p, err := extractProjectID(creds); err == nil && p != "" {
 			pid = p
 		}
-	}
-	if pid == "" {
-		pid = "trading-bot-project"
 	}
 
 	return creds, pid
@@ -296,22 +306,42 @@ func findServiceAccountKeyInDir(dir string) string {
 	candidates, _ := filepath.Glob(filepath.Join(dir, "daytrade-agent-*.json"))
 	more, _ := filepath.Glob(filepath.Join(dir, "*credential*.json"))
 	candidates = append(candidates, more...)
+	sort.Strings(candidates)
 
 	seen := make(map[string]bool, len(candidates))
+	var valid []string
 	for _, candidate := range candidates {
 		if seen[candidate] {
 			continue
 		}
 		seen[candidate] = true
 		if isServiceAccountKeyFile(candidate) {
-			return candidate
+			valid = append(valid, candidate)
 		}
+	}
+	if len(valid) > 1 {
+		slog.Warn("⚠️ 複数のGCPサービスアカウントキーが検出されました。意図しないプロジェクトへの送信を防ぐため GOOGLE_APPLICATION_CREDENTIALS の明示指定を推奨します",
+			slog.Int("count", len(valid)),
+			slog.String("selected", valid[0]),
+		)
+	}
+	if len(valid) > 0 {
+		return valid[0]
 	}
 	return ""
 }
 
+func readBoundedJSON(jsonPath string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(jsonPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
 func isServiceAccountKeyFile(jsonPath string) bool {
-	data, err := os.ReadFile(jsonPath)
+	data, err := readBoundedJSON(jsonPath, 1<<20)
 	if err != nil {
 		return false
 	}
@@ -327,7 +357,7 @@ func isServiceAccountKeyFile(jsonPath string) bool {
 }
 
 func extractProjectID(jsonPath string) (string, error) {
-	data, err := os.ReadFile(jsonPath)
+	data, err := readBoundedJSON(jsonPath, 1<<20)
 	if err != nil {
 		return "", err
 	}

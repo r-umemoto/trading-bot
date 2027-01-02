@@ -102,3 +102,15 @@ func TestLocalRepository_SaveError(t *testing.T) {
 		t.Fatal("expected Save to fail when outputDir is a file path")
 	}
 }
+
+func TestLocalRepository_RejectsInvalidDatePathTraversal(t *testing.T) {
+	repo := reportinfra.NewLocalRepository(t.TempDir())
+	ctx := context.Background()
+
+	if err := repo.Save(ctx, &report.DailyReport{Date: "../../escape"}); err == nil {
+		t.Fatal("expected Save to reject path traversal date")
+	}
+	if _, err := repo.Load(ctx, "../escape"); err == nil {
+		t.Fatal("expected Load to reject path traversal date")
+	}
+}

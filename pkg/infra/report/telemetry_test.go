@@ -101,3 +101,26 @@ func assertClose(t *testing.T, name string, got, want float64) {
 		t.Errorf("%s: got %.4f, want %.4f", name, got, want)
 	}
 }
+
+func TestLoadExecutionMetricsFromDir_PartialFillsAndPartialExits(t *testing.T) {
+	dir := t.TempDir()
+	// 2回の分割エントリー (100@1000 + 100@1000 = 想定元本200,000) に対し、
+	// 2回の分割決済 (100株 PnL=+1000, 100株 PnL=+1000 -> 合計PnL=+2000, Edge = 2000/200000 * 10000 = 100bps)
+	content := `{"msg":"STAGE_ACTION_FILL","fill_price":1000,"qty":100,"slippage_bps":0,"latency_ms":50}
+{"msg":"STAGE_ACTION_FILL","fill_price":1000,"qty":100,"slippage_bps":0,"latency_ms":50}
+{"msg":"STAGE_ACTION_EXIT","qty":100,"pnl":1000}
+{"msg":"STAGE_ACTION_EXIT","qty":100,"pnl":1000}
+`
+	if err := os.WriteFile(filepath.Join(dir, "7203_telemetry.jsonl"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := LoadExecutionMetricsFromDir(dir)
+	if err != nil {
+		t.Fatalf("LoadExecutionMetricsFromDir failed: %v", err)
+	}
+	if m.Fills != 2 || m.CompletedTrades != 2 {
+		t.Fatalf("expected Fills=2 CompletedTrades=2, got %+v", m)
+	}
+	assertClose(t, "EdgeBps", m.EdgeBps, 100.0)
+}
