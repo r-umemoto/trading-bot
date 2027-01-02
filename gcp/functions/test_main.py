@@ -360,6 +360,78 @@ class TestWeeklyHealthReportAtomicLock(unittest.TestCase):
         self.assertEqual(tweeted, [])
         self.assertIn("already_posted", body)
 
+    def test_post_to_x_raises_on_tweet_failure_for_eventarc_retry(self):
+        class FakeEventData:
+            def to_dict(self):
+                return {
+                    "value": {
+                        "fields": {
+                            "date": {"string_value": "2026-12-18"},
+                            "total": {"map_value": {"fields": {"trades": {"integer_value": 1}, "wins": {"integer_value": 1}, "losses": {"integer_value": 0}, "draws": {"integer_value": 0}, "total_pnl": {"double_value": 1000.0}}}},
+                        }
+                    }
+                }
+
+        class FailingXClient:
+            def create_tweet(self, text):
+                raise RuntimeError("X API 503 temporary outage")
+
+        orig_get_x = main.get_x_client
+        orig_deser = getattr(main.firestoredata, "DocumentEventData", None)
+        try:
+            main.firestoredata.DocumentEventData = types.SimpleNamespace(deserialize=lambda data: FakeEventData())
+            main.get_x_client = lambda: FailingXClient()
+            ce = types.SimpleNamespace(data=b"dummy")
+            ce_dict = {"id": "ev-1", "type": "google.cloud.firestore.document.v1.written"}
+
+            class FakeCloudEvent(dict):
+                def __init__(self, d, data):
+                    super().__init__(d)
+                    self.data = data
+
+            with self.assertRaises(RuntimeError):
+                main.post_to_x(FakeCloudEvent(ce_dict, b"dummy"))
+        finally:
+            main.get_x_client = orig_get_x
+            if orig_deser is not None:
+                main.firestoredata.DocumentEventData = orig_deser
+
+    def test_post_to_x_skips_update_event_to_prevent_duplicate_tweet(self):
+        class FakeUpdateEventData:
+            def to_dict(self):
+                fields = {
+                    "date": {"string_value": "2026-12-18"},
+                    "total": {"map_value": {"fields": {"trades": {"integer_value": 1}, "total_pnl": {"double_value": 1000.0}}}},
+                }
+                return {"value": {"fields": fields}, "old_value": {"fields": fields}}
+
+        tweeted = []
+
+        class FakeXClient:
+            def create_tweet(self, text):
+                tweeted.append(text)
+                return types.SimpleNamespace(data={"id": "tw-dup"})
+
+        orig_get_x = main.get_x_client
+        orig_deser = getattr(main.firestoredata, "DocumentEventData", None)
+        try:
+            main.firestoredata.DocumentEventData = types.SimpleNamespace(deserialize=lambda data: FakeUpdateEventData())
+            main.get_x_client = lambda: FakeXClient()
+
+            class FakeCloudEvent(dict):
+                def __init__(self, d, data):
+                    super().__init__(d)
+                    self.data = data
+
+            msg, status = main.post_to_x(FakeCloudEvent({"id": "ev-2", "type": "written"}, b"dummy"))
+            self.assertEqual(status, 200)
+            self.assertIn("Updated document skipped", msg)
+            self.assertEqual(tweeted, [])
+        finally:
+            main.get_x_client = orig_get_x
+            if orig_deser is not None:
+                main.firestoredata.DocumentEventData = orig_deser
+
 
 if __name__ == "__main__":
     unittest.main()

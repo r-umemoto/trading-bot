@@ -148,7 +148,11 @@ func parseTelemetryFile(
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
 
-	var curFill *telemetryEvent
+	var (
+		openQty      float64
+		openNotional float64
+		hasOpenFill  bool
+	)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
@@ -162,8 +166,10 @@ func parseTelemetryFile(
 
 		switch ev.Msg {
 		case "STAGE_ACTION_FILL":
-			evCopy := ev
-			curFill = &evCopy
+			// 複数回の分割エントリー約定を合算保持し、最終約定のみで想定元本が上書きされないようにする
+			openQty += math.Abs(ev.Qty)
+			openNotional += math.Abs(ev.FillPrice * ev.Qty)
+			hasOpenFill = true
 			*fillCount++
 			if ev.SlippageBps != nil && !math.IsNaN(*ev.SlippageBps) && !math.IsInf(*ev.SlippageBps, 0) {
 				*slips = append(*slips, *ev.SlippageBps)
@@ -172,7 +178,7 @@ func parseTelemetryFile(
 				*lats = append(*lats, *ev.LatencyMs)
 			}
 		case "STAGE_ACTION_EXIT":
-			if curFill == nil {
+			if !hasOpenFill {
 				continue
 			}
 			*pnls = append(*pnls, ev.PnL)
@@ -181,11 +187,29 @@ func parseTelemetryFile(
 			} else if ev.PnL < 0 {
 				*losses = append(*losses, ev.PnL)
 			}
-			notional := math.Abs(curFill.FillPrice * curFill.Qty)
-			if notional > 0 {
-				*totalNotional += notional
+			if ev.Qty > 0 && openQty > 0 {
+				closedQty := math.Min(math.Abs(ev.Qty), openQty)
+				avgEntry := openNotional / openQty
+				notional := avgEntry * closedQty
+				if notional > 0 {
+					*totalNotional += notional
+				}
+				openQty -= closedQty
+				openNotional -= notional
+				if openQty <= 1e-9 {
+					openQty = 0
+					openNotional = 0
+					hasOpenFill = false
+				}
+			} else {
+				// EXIT イベントに qty フィールドが無い場合は全量決済として精算
+				if openNotional > 0 {
+					*totalNotional += openNotional
+				}
+				openQty = 0
+				openNotional = 0
+				hasOpenFill = false
 			}
-			curFill = nil
 		}
 	}
 
