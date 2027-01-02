@@ -205,6 +205,10 @@ func (o *PairTradingOperation) HandleTick(t tick.Tick) []FireAction {
 	var actions []FireAction
 
 	// 3. 金額等価になるように数量をスケーリング (100株単位に丸める)
+	// tradeQty <= 0 の不正設定で片脚のみ 100 株へクランプされる裸発注を防ぐ
+	if o.tradeQty <= 0 {
+		return nil
+	}
 	qtyA_scaled := o.tradeQty
 	qtyB_scaled := o.tradeQty
 
@@ -226,6 +230,7 @@ func (o *PairTradingOperation) HandleTick(t tick.Tick) []FireAction {
 	if qtyA == 0 && qtyB == 0 {
 		// ノーポジションのとき、スプレッド乖離を判定してエントリー
 		// 新規エントリー時のみ時間帯フィルターおよび片脚拒絶/スキップ後のクールダウンを適用する
+		hasPendingOrders := len(o.nestA.GetActiveOrders()) > 0 || len(o.nestB.GetActiveOrders()) > 0
 		if !entryBlocked && o.isAllowedTimeForEntry(now) {
 			if priceDiff > o.thresholdPriceDiff {
 				o.logger.Warn("PAIR_ENTRY_SIGNAL_DETECTED", slog.String("reason", "spread_exceeded_positive_threshold"))
@@ -237,8 +242,17 @@ func (o *PairTradingOperation) HandleTick(t tick.Tick) []FireAction {
 				// 銘柄Aを買い、銘柄Bを売る
 				o.strategyA.SetTarget(strategy.TargetPosition{Qty: qtyA_scaled, Price: 0.0, OrderType: order.ORDER_TYPE_MARKET, Reason: "PairEntry_BuyA"})
 				o.strategyB.SetTarget(strategy.TargetPosition{Qty: -qtyB_scaled, Price: 0.0, OrderType: order.ORDER_TYPE_MARKET, Reason: "PairEntry_SellB"})
+			} else if !hasPendingOrders {
+				// 送信失敗等でアクティブ注文が消滅した後、スプレッドが縮小した状態で古い目標が残らないようフラットへリセット
+				o.strategyA.SetTarget(strategy.TargetPosition{Qty: 0.0})
+				o.strategyB.SetTarget(strategy.TargetPosition{Qty: 0.0})
 			}
 		} else {
+			if !hasPendingOrders {
+				// エントリー禁止時間帯・クールダウン中に古い目標が残って誤発火するのを防止
+				o.strategyA.SetTarget(strategy.TargetPosition{Qty: 0.0})
+				o.strategyB.SetTarget(strategy.TargetPosition{Qty: 0.0})
+			}
 			if math.Abs(priceDiff) > o.thresholdPriceDiff {
 				o.logger.Info("PAIR_ENTRY_SKIPPED_BY_TIME_FILTER",
 					slog.String("reason", "outside_golden_time_windows"),

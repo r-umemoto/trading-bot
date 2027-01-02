@@ -86,6 +86,96 @@ func TestValidate(t *testing.T) {
 			opTargets: nil,
 			wantErr:   true,
 		},
+		{
+			name: "正常系: pair_trading の必須パラメータが有効",
+			targets: []SymbolTarget{
+				{Symbol: "7201", Enabled: true},
+				{Symbol: "7267", Enabled: true},
+			},
+			opTargets: []OperationTarget{
+				{
+					ID:   "Pair_7201_7267",
+					Type: "pair_trading",
+					Params: map[string]interface{}{
+						"symbol_a":  "7201",
+						"symbol_b":  "7267",
+						"qty":       100.0,
+						"threshold": 0.01,
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "エラー: pair_trading で同一銘柄ペア",
+			targets: []SymbolTarget{
+				{Symbol: "7201", Enabled: true},
+			},
+			opTargets: []OperationTarget{
+				{
+					ID:   "Pair_Self",
+					Type: "pair_trading",
+					Params: map[string]interface{}{
+						"symbol_a":  "7201",
+						"symbol_b":  "7201",
+						"qty":       100.0,
+						"threshold": 0.01,
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "エラー: pair_trading で qty 未指定または0以下",
+			targets: []SymbolTarget{
+				{Symbol: "7201", Enabled: true},
+				{Symbol: "7267", Enabled: true},
+			},
+			opTargets: []OperationTarget{
+				{
+					ID:   "Pair_NoQty",
+					Type: "pair_trading",
+					Params: map[string]interface{}{
+						"symbol_a":  "7201",
+						"symbol_b":  "7267",
+						"threshold": 0.01,
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "エラー: pair_trading で threshold 未指定または0以下",
+			targets: []SymbolTarget{
+				{Symbol: "7201", Enabled: true},
+				{Symbol: "7267", Enabled: true},
+			},
+			opTargets: []OperationTarget{
+				{
+					ID:   "Pair_NoThreshold",
+					Type: "pair_trading",
+					Params: map[string]interface{}{
+						"symbol_a": "7201",
+						"symbol_b": "7267",
+						"qty":      100.0,
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "エラー: 未対応の op.Type",
+			targets: []SymbolTarget{
+				{Symbol: "8306", Enabled: true},
+			},
+			opTargets: []OperationTarget{
+				{
+					ID:   "Op_Unknown",
+					Type: "unknown_strategy_type",
+				},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

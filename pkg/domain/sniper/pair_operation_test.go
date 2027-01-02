@@ -675,5 +675,43 @@ func TestPairTradingOperation_SafetyGuards_LeggingStopLossEOD(t *testing.T) {
 			t.Fatalf("expected 2 actions after pair entry cooldown elapsed, got %d", len(actionsAfter))
 		}
 	})
+
+	t.Run("Stale entry target resets when flat after transient send failure", func(t *testing.T) {
+		op, _, _, dp := newPairOp()
+		now := time.Date(2026, 6, 1, 10, 0, 0, 0, pairTradingJST)
+		// 1. スプレッド乖離でエントリー試行
+		tickA := tick.Tick{Symbol: "7203", Price: 1020.0, OpeningPrice: 1000.0, CurrentPriceTime: now}
+		tickB := tick.Tick{Symbol: "7267", Price: 1000.0, OpeningPrice: 1000.0, CurrentPriceTime: now}
+		dp.PushTick(tickA)
+		dp.PushTick(tickB)
+
+		actions := op.HandleTick(tickA)
+		if len(actions) != 2 {
+			t.Fatalf("expected 2 entry actions, got %d", len(actions))
+		}
+		// 両脚が一時通信エラー（FailSendingOrder）でアクティブ注文から退避
+		op.FailSendingOrder(actions[0].SniperID, actions[0].Bullet.(OrderBullet).Order)
+		op.FailSendingOrder(actions[1].SniperID, actions[1].Bullet.(OrderBullet).Order)
+
+		// 2. スプレッド縮小後（閾値内）の次Tickで、古い目標が残留して誤エントリーされないこと
+		revertedTickA := tick.Tick{Symbol: "7203", Price: 1001.0, OpeningPrice: 1000.0, CurrentPriceTime: now.Add(2 * time.Second)}
+		dp.PushTick(revertedTickA)
+		if got := op.HandleTick(revertedTickA); len(got) != 0 {
+			t.Fatalf("expected 0 actions after spread reverted to neutral, got %d", len(got))
+		}
+	})
+
+	t.Run("Zero tradeQty does not fire single-legged order", func(t *testing.T) {
+		op, _, _, dp := newPairOp()
+		op.tradeQty = 0
+		now := time.Date(2026, 6, 1, 10, 0, 0, 0, pairTradingJST)
+		tickA := tick.Tick{Symbol: "7203", Price: 1020.0, OpeningPrice: 1000.0, CurrentPriceTime: now}
+		tickB := tick.Tick{Symbol: "7267", Price: 2000.0, OpeningPrice: 2000.0, CurrentPriceTime: now}
+		dp.PushTick(tickA)
+		dp.PushTick(tickB)
+		if got := op.HandleTick(tickA); len(got) != 0 {
+			t.Fatalf("expected 0 actions when tradeQty<=0, got %d", len(got))
+		}
+	})
 }
 

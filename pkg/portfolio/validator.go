@@ -84,6 +84,20 @@ func Validate(targets []SymbolTarget, opTargets []OperationTarget) error {
 					return fmt.Errorf("ペアトレード作戦 (ID=%s) の対象銘柄 %s は portfolio.json で無効 (enabled: false) に設定されています", op.ID, sym)
 				}
 			}
+			if symbolA == symbolB {
+				return fmt.Errorf("ペアトレード作戦 (ID=%s) で symbol_a と symbol_b に同一銘柄 (%s) が指定されています", op.ID, symbolA)
+			}
+			qty, _ := op.Params["qty"].(float64)
+			if qty <= 0 {
+				return fmt.Errorf("ペアトレード作戦 (ID=%s) の qty は正の値を指定してください (got: %v)", op.ID, op.Params["qty"])
+			}
+			threshold, _ := op.Params["threshold"].(float64)
+			if threshold <= 0 {
+				return fmt.Errorf("ペアトレード作戦 (ID=%s) の threshold は正の値を指定してください (got: %v)", op.ID, op.Params["threshold"])
+			}
+
+		default:
+			return fmt.Errorf("operations.json の作戦 (ID=%s) に未対応の type が指定されています: %q", op.ID, op.Type)
 		}
 	}
 
