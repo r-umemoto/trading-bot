@@ -268,14 +268,6 @@ func BuildOperationsFromConfigs(
 		}
 	}
 
-	// 未配備の「はぐれスナイパー」を自動救済するフォールバック配備（セーフティネット）
-	for symbol, symSnipers := range snipersBySymbol {
-		nest := newNest(symbol, symSnipers)
-		opID := fmt.Sprintf("FallbackOp_%s", symbol)
-		operations = append(operations, sniper.NewDefaultOperation(opID, nest))
-		slog.Warn("作戦に未登録のスナイパーをフォールバック作戦として自動配備しました", slog.String("symbol", symbol))
-	}
-
 	return operations
 }
 
