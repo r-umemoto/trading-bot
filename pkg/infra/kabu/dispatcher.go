@@ -338,27 +338,34 @@ func (d *OrderDispatcher) pickBestJob() *OrderJob {
 }
 
 func (d *OrderDispatcher) executeJob(ctx context.Context, job *OrderJob) {
-	var jobSucceeded bool
-	defer close(job.ResultChan)
-	defer func() {
+	var finalized bool
+	// ResultChan への送信（待機ゴルーチンの起床）より前に inFlightKeys / completedKeys を確定させ、
+	// 失敗直後の即時リトライと inFlightKeys 削除のスケジューリング競合を防ぐ（happens-before 保証）。
+	finalize := func(succeeded bool) {
+		if finalized {
+			return
+		}
+		finalized = true
 		if job.Key != "" {
 			d.jobMu.Lock()
 			delete(d.inFlightKeys, job.Key)
 			// 送信に成功したジョブのみ1秒間のリバウンド抑止（completedKeys）を記録する。
 			// 一時エラー時に記録するとキャンセル再試行やIFD子注文リトライまで ErrOrderSkipped で握り潰されるのを防ぐ。
-			if jobSucceeded {
+			if succeeded {
 				d.completedKeys[job.Key] = time.Now()
 			}
 			d.jobMu.Unlock()
 		}
-	}()
+	}
+	defer close(job.ResultChan)
+	defer finalize(false)
 
 	apiCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	if job.OrderID != "" {
 		err := d.sender.CancelOrderRaw(apiCtx, job.OrderID)
-		jobSucceeded = (err == nil)
+		finalize(err == nil)
 		job.ResultChan <- order.OrderResult{
 			Symbol:  job.Symbol,
 			OrderID: job.OrderID,
@@ -370,6 +377,7 @@ func (d *OrderDispatcher) executeJob(ctx context.Context, job *OrderJob) {
 	if job.OrderPtr != nil {
 		updatedOrder, err := d.sender.SendOrderRaw(apiCtx, order.SendOrderInput{Order: job.OrderPtr})
 		if err != nil {
+			finalize(false)
 			job.ResultChan <- order.OrderResult{
 				Symbol: job.Symbol,
 				Order:  job.OrderPtr,
@@ -377,9 +385,9 @@ func (d *OrderDispatcher) executeJob(ctx context.Context, job *OrderJob) {
 			}
 			return
 		}
-		jobSucceeded = true
 		// 指針: 内部の状態を更新
 		*job.OrderPtr = *updatedOrder
+		finalize(true)
 		job.ResultChan <- order.OrderResult{
 			Symbol:  job.Symbol,
 			OrderID: updatedOrder.ID,
