@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +36,8 @@ func main() {
 	http.HandleFunc("/kabusapi/cancelorder", handleCancelOrder)
 	http.HandleFunc("/kabusapi/register", handleRegister)
 	http.HandleFunc("/kabusapi/unregister/all", handleUnregisterAll)
+	http.HandleFunc("/kabusapi/symbol/", handleSymbol)
+	http.HandleFunc("/kabusapi/board/", handleBoard)
 
 	port := ":18082"
 	fmt.Printf("[Mock] サーバー起動: ポート%sで待機中...\n", port)
@@ -81,10 +84,33 @@ func streamCSV(conn *websocket.Conn) {
 	defer file.Close()
 
 	reader := csv.NewReader(file)
-	// ヘッダーを飛ばす
-	if _, err := reader.Read(); err != nil {
+	header, err := reader.Read()
+	if err != nil {
 		return
 	}
+
+	colIdx := make(map[string]int, len(header))
+	for i, col := range header {
+		colIdx[strings.ToLower(strings.TrimSpace(col))] = i
+	}
+	findCol := func(fallback int, names ...string) int {
+		for _, name := range names {
+			if idx, ok := colIdx[name]; ok {
+				return idx
+			}
+		}
+		return fallback
+	}
+
+	statusIdx := findCol(9, "currentpricestatus", "current_price_status")
+	changeStatusIdx := findCol(10, "currentpricechangestatus", "current_price_change_status")
+	openingIdx := findCol(11, "openingprice", "opening_price")
+	prevCloseIdx := findCol(-1, "previousclose", "previous_close")
+	tradingValueIdx := findCol(12, "tradingvalue", "trading_value")
+	mktSellIdx := findCol(13, "marketordersellqty", "market_order_sell_qty")
+	mktBuyIdx := findCol(14, "marketorderbuyqty", "market_order_buy_qty")
+	overSellIdx := findCol(15, "oversellqty", "over_sell_qty")
+	underBuyIdx := findCol(16, "underbuyqty", "under_buy_qty")
 
 	var lastSecond string
 	for {
@@ -96,6 +122,9 @@ func streamCSV(conn *websocket.Conn) {
 		if err != nil {
 			log.Printf("CSV読み取りエラー: %v\n", err)
 			break
+		}
+		if len(record) < 9 {
+			continue
 		}
 
 		// 時刻(HH:MM:SS.mmm)から秒(HH:MM:SS)の部分を取り出す
@@ -119,6 +148,10 @@ func streamCSV(conn *websocket.Conn) {
 
 		volume, _ := strconv.ParseFloat(record[3], 64)
 		vwap, _ := strconv.ParseFloat(record[4], 64)
+		askPrice, _ := strconv.ParseFloat(record[5], 64)
+		askQty, _ := strconv.ParseFloat(record[6], 64)
+		bidPrice, _ := strconv.ParseFloat(record[7], 64)
+		bidQty, _ := strconv.ParseFloat(record[8], 64)
 
 		msg := map[string]interface{}{
 			"Symbol":           record[1],
@@ -126,56 +159,57 @@ func streamCSV(conn *websocket.Conn) {
 			"TradingVolume":    volume,
 			"VWAP":             vwap,
 			"CurrentPriceTime": time.Now().Format(time.RFC3339),
+			"Sell1":            map[string]interface{}{"Price": askPrice, "Qty": askQty},
+			"Buy1":             map[string]interface{}{"Price": bidPrice, "Qty": bidQty},
 		}
 
-		// 最良気配 (Sell1/Buy1)
-		if len(record) > 6 {
-			askPrice, _ := strconv.ParseFloat(record[5], 64)
-			askQty, _ := strconv.ParseFloat(record[6], 64)
-			msg["Sell1"] = map[string]interface{}{
-				"Price": askPrice,
-				"Qty":   askQty,
-			}
-		}
-		if len(record) > 8 {
-			bidPrice, _ := strconv.ParseFloat(record[7], 64)
-			bidQty, _ := strconv.ParseFloat(record[8], 64)
-			msg["Buy1"] = map[string]interface{}{
-				"Price": bidPrice,
-				"Qty":   bidQty,
+		// 54列フォーマットの2〜10本目板情報
+		if len(record) >= 45 {
+			for i := 0; i < 9; i++ {
+				base := 9 + (i * 4)
+				aP, _ := strconv.ParseFloat(record[base], 64)
+				aQ, _ := strconv.ParseFloat(record[base+1], 64)
+				bP, _ := strconv.ParseFloat(record[base+2], 64)
+				bQ, _ := strconv.ParseFloat(record[base+3], 64)
+				msg[fmt.Sprintf("Sell%d", i+2)] = map[string]interface{}{"Price": aP, "Qty": aQ}
+				msg[fmt.Sprintf("Buy%d", i+2)] = map[string]interface{}{"Price": bP, "Qty": bQ}
 			}
 		}
 
-		// ステータス・四本値等
-		if len(record) > 9 {
-			status, _ := strconv.Atoi(record[9])
+		// ステータス・四本値等（ヘッダー位置に基づいて取得）
+		if statusIdx >= 0 && statusIdx < len(record) {
+			status, _ := strconv.Atoi(record[statusIdx])
 			msg["CurrentPriceStatus"] = status
 		}
-		if len(record) > 10 {
-			msg["CurrentPriceChangeStatus"] = record[10]
+		if changeStatusIdx >= 0 && changeStatusIdx < len(record) {
+			msg["CurrentPriceChangeStatus"] = record[changeStatusIdx]
 		}
-		if len(record) > 11 {
-			val, _ := strconv.ParseFloat(record[11], 64)
+		if openingIdx >= 0 && openingIdx < len(record) {
+			val, _ := strconv.ParseFloat(record[openingIdx], 64)
 			msg["OpeningPrice"] = val
 		}
-		if len(record) > 12 {
-			val, _ := strconv.ParseFloat(record[12], 64)
+		if prevCloseIdx >= 0 && prevCloseIdx < len(record) {
+			val, _ := strconv.ParseFloat(record[prevCloseIdx], 64)
+			msg["PreviousClose"] = val
+		}
+		if tradingValueIdx >= 0 && tradingValueIdx < len(record) {
+			val, _ := strconv.ParseFloat(record[tradingValueIdx], 64)
 			msg["TradingValue"] = val
 		}
-		if len(record) > 13 {
-			val, _ := strconv.ParseFloat(record[13], 64)
+		if mktSellIdx >= 0 && mktSellIdx < len(record) {
+			val, _ := strconv.ParseFloat(record[mktSellIdx], 64)
 			msg["MarketOrderSellQty"] = val
 		}
-		if len(record) > 14 {
-			val, _ := strconv.ParseFloat(record[14], 64)
+		if mktBuyIdx >= 0 && mktBuyIdx < len(record) {
+			val, _ := strconv.ParseFloat(record[mktBuyIdx], 64)
 			msg["MarketOrderBuyQty"] = val
 		}
-		if len(record) > 15 {
-			val, _ := strconv.ParseFloat(record[15], 64)
+		if overSellIdx >= 0 && overSellIdx < len(record) {
+			val, _ := strconv.ParseFloat(record[overSellIdx], 64)
 			msg["OverSellQty"] = val
 		}
-		if len(record) > 16 {
-			val, _ := strconv.ParseFloat(record[16], 64)
+		if underBuyIdx >= 0 && underBuyIdx < len(record) {
+			val, _ := strconv.ParseFloat(record[underBuyIdx], 64)
 			msg["UnderBuyQty"] = val
 		}
 
@@ -183,7 +217,7 @@ func streamCSV(conn *websocket.Conn) {
 		if err := conn.WriteMessage(websocket.TextMessage, jsonData); err != nil {
 			break
 		}
-		fmt.Printf("🌊 モック相場(CSV): %s %s %.1f (Ask:%.1f, Bid:%.1f)\n", record[1], record[0], price, msg["Sell1"].(map[string]interface{})["Price"], msg["Buy1"].(map[string]interface{})["Price"])
+		fmt.Printf("🌊 モック相場(CSV): %s %s %.1f (Ask:%.1f, Bid:%.1f)\n", record[1], record[0], price, askPrice, bidPrice)
 	}
 }
 
@@ -479,6 +513,21 @@ func handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 		"OrderId": "",
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+		mockStateMu.Lock()
+		for i := range mockOrders {
+			if id, ok := mockOrders[i]["ID"].(string); ok && id == req.OrderID {
+				mockOrders[i]["State"] = 5 // STATE_FINISHED
+				details, _ := mockOrders[i]["Details"].([]map[string]interface{})
+				details = append(details, map[string]interface{}{
+					"RecType":      6, // RECTYPE_CANCELED
+					"ExecutionDay": time.Now().Format(time.RFC3339),
+				})
+				mockOrders[i]["Details"] = details
+				break
+			}
+		}
+		mockStateMu.Unlock()
+
 		response = map[string]interface{}{
 			"Result":  0,
 			"OrderId": req.OrderID,
@@ -492,11 +541,13 @@ func handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Symbols []map[string]interface{} `json:"Symbols"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	// API仕様通りのJSONを返す
 	response := map[string]interface{}{
-		"ResultCode": 0,
-		"Token":      "mock_token_99999",
+		"RegistList": req.Symbols,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -504,13 +555,62 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleUnregisterAll(w http.ResponseWriter, r *http.Request) {
-
-	// API仕様通りのJSONを返す
 	response := map[string]interface{}{
-		"ResultCode": 0,
-		"Token":      "mock_token_99999",
+		"RegistList": []interface{}{},
 	}
 
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func parseSymbolAndExchange(path, prefix string) (string, int) {
+	raw := strings.TrimPrefix(path, prefix)
+	parts := strings.SplitN(raw, "@", 2)
+	sym := parts[0]
+	ex := 1
+	if len(parts) == 2 {
+		if v, err := strconv.Atoi(parts[1]); err == nil {
+			ex = v
+		}
+	}
+	return sym, ex
+}
+
+func handleSymbol(w http.ResponseWriter, r *http.Request) {
+	sym, ex := parseSymbolAndExchange(r.URL.Path, "/kabusapi/symbol/")
+	response := map[string]interface{}{
+		"Symbol":          sym,
+		"SymbolName":      "Mock " + sym,
+		"Exchange":        ex,
+		"PriceRangeGroup": "10000",
+		"UpperLimit":      100000.0,
+		"LowerLimit":      1.0,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleBoard(w http.ResponseWriter, r *http.Request) {
+	sym, ex := parseSymbolAndExchange(r.URL.Path, "/kabusapi/board/")
+	lastPricesMu.RLock()
+	price := lastPrices[sym]
+	lastPricesMu.RUnlock()
+	if price <= 0 {
+		price = 1000.0
+	}
+	response := map[string]interface{}{
+		"Symbol":           sym,
+		"SymbolName":       "Mock " + sym,
+		"Exchange":         ex,
+		"CurrentPrice":     price,
+		"CurrentPriceTime": time.Now().Format(time.RFC3339),
+		"PreviousClose":    price,
+		"OpeningPrice":     price,
+		"VWAP":             price,
+		"TradingVolume":    1000.0,
+		"Sell1":            map[string]interface{}{"Price": price + 1, "Qty": 100.0},
+		"Buy1":             map[string]interface{}{"Price": price, "Qty": 100.0},
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
 }

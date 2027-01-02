@@ -2,6 +2,7 @@ package backtest
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
@@ -343,10 +344,11 @@ func TestSniper_ShortCover_TDD_Verification(t *testing.T) {
 
 	nest.AddOrder(s.ID, ordBullet1.Order)
 
-	_, err := g.SendOrder(context.Background(), order.SendOrderInput{Order: ordBullet1.Order})
+	sent1, err := g.SendOrder(context.Background(), order.SendOrderInput{Order: ordBullet1.Order})
 	if err != nil {
 		t.Fatalf("🚨 【バグ再現】新規空売りの発注に失敗しました。新規注文が返済注文に誤変換されています: %v", err)
 	}
+	nest.UpdateOrderID(s.ID, ordBullet1.Order, sent1.ID)
 
 	// 注文約定（ポジション保有）
 	g.ProcessTick(tick.Tick{
@@ -516,6 +518,62 @@ func TestSyncBacktestGateway_VolumeDeltaResetNoNegative(t *testing.T) {
 
 	if g.cumulativeVolumes[ord.ID] != 300 {
 		t.Fatalf("expected cumulativeVolumes=300 (non-negative after volume reset), got %v", g.cumulativeVolumes[ord.ID])
+	}
+}
+
+func TestSyncBacktestGateway_HoldQtyLockingRejectErrorAndExecutionID(t *testing.T) {
+	g := NewSyncBacktestGateway(ExecutionModelTouch, 0)
+	baseTime, _ := time.Parse("15:04:05.000", "10:00:00.000")
+
+	g.ProcessTick(tick.Tick{Symbol: "7203", Price: 2000, CurrentPriceTime: baseTime})
+
+	// 呼び出し元の Order ポインタが SendOrder によって直接書き換えられないこと
+	entryReq := order.NewOrder("local-entry-1", "7203", order.ACTION_BUY, 2000, 100, order.WithCashMargin(order.CASH_MARGIN_MARGIN_ENTRY))
+	sentEntry, err := g.SendOrder(context.Background(), order.SendOrderInput{Order: entryReq})
+	if err != nil {
+		t.Fatalf("entry SendOrder failed: %v", err)
+	}
+	if entryReq.ID != "local-entry-1" {
+		t.Fatalf("expected caller order ID not to be mutated, got %q", entryReq.ID)
+	}
+
+	// 約定させて建玉を作成
+	g.ProcessTick(tick.Tick{Symbol: "7203", Price: 2000, CurrentPriceTime: baseTime.Add(time.Second)})
+
+	// 建玉の ExecutionID が注文約定の ExecID と一致すること
+	positions, _ := g.GetPositions(context.Background(), order.PRODUCT_MARGIN)
+	if len(positions) != 1 || positions[0].ExecutionID != "exec_"+sentEntry.ID {
+		t.Fatalf("expected position ExecutionID 'exec_%s', got %+v", sentEntry.ID, positions)
+	}
+
+	// 1件目の指値返済注文を投入 -> HoldQty が 100 拘束されること
+	exit1, err := g.SendOrder(context.Background(), order.SendOrderInput{
+		Order: order.NewOrder("local-exit-1", "7203", order.ACTION_SELL, 2050, 100, order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT)),
+	})
+	if err != nil {
+		t.Fatalf("first exit SendOrder failed: %v", err)
+	}
+
+	// 同じ建玉に対して2件目の返済注文を重複投入 -> HoldQty 拘束により RejectError で拒絶されること
+	_, err = g.SendOrder(context.Background(), order.SendOrderInput{
+		Order: order.NewOrder("local-exit-2", "7203", order.ACTION_SELL, 2040, 100, order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT)),
+	})
+	if err == nil {
+		t.Fatal("expected duplicate exit order against held position to be rejected")
+	}
+	var rejErr order.RejectError
+	if !errors.As(err, &rejErr) || !rejErr.IsRejected() {
+		t.Fatalf("expected order.RejectError, got %T: %v", err, err)
+	}
+
+	// 1件目をキャンセルすると HoldQty が解放され、再返済が可能になること
+	if err := g.CancelOrder(context.Background(), exit1.ID); err != nil {
+		t.Fatalf("CancelOrder failed: %v", err)
+	}
+	if _, err := g.SendOrder(context.Background(), order.SendOrderInput{
+		Order: order.NewOrder("local-exit-3", "7203", order.ACTION_SELL, 2040, 100, order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT)),
+	}); err != nil {
+		t.Fatalf("expected exit SendOrder after cancel to succeed, got %v", err)
 	}
 }
 
