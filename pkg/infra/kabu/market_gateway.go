@@ -321,11 +321,15 @@ func (m *MarketGateway) SendOrderRaw(ctx context.Context, input order.SendOrderI
 
 	AccountType := 0
 	switch req.AccountType {
+	case order.ACCOUNT_GENERAL:
+		AccountType = 2
 	case order.ACCOUNT_SPECIAL:
 		AccountType = 4
+	case order.ACCOUNT_CORPORATE:
+		AccountType = 12
 	}
 	if AccountType == 0 {
-		return ord, fmt.Errorf("口座種別が不正です")
+		return ord, fmt.Errorf("口座種別が不正です (AccountType: %d)", req.AccountType)
 	}
 
 	securityType := 0
@@ -425,13 +429,12 @@ func (m *MarketGateway) SendOrderRaw(ctx context.Context, input order.SendOrderI
 		ClosePositions:     closePositions,
 	}
 
-	fmt.Printf("発注完了 %+v\n", kabReq)
-
 	reqStart := time.Now()
 	resp, err := m.client.SendOrderContext(ctx, kabReq)
 	if err != nil {
 		return ord, fmt.Errorf("カブコムAPI発注失敗: %w", err)
 	}
+	fmt.Printf("発注完了 OrderID=%s %+v\n", resp.OrderId, kabReq)
 	if m.dataPool != nil {
 		m.dataPool.RecordOrderRTT(time.Since(reqStart))
 	}
@@ -1289,12 +1292,6 @@ func (m *MarketGateway) RegisterSymbols(ctx context.Context, reqs []market.Resis
 		return nil
 	}
 
-	m.regMu.Lock()
-	for _, req := range reqs {
-		m.registeredSymbols[req.Symbol] = req
-	}
-	m.regMu.Unlock()
-
 	// 0. チャネルマップの初期化
 	m.chMu.Lock()
 	for _, req := range reqs {
@@ -1305,7 +1302,7 @@ func (m *MarketGateway) RegisterSymbols(ctx context.Context, reqs []market.Resis
 	}
 	m.chMu.Unlock()
 
-	// 50銘柄ずつバッチ処理
+	// 50銘柄ずつバッチ処理（API登録に成功したバッチのみ registeredSymbols へ反映する）
 	const batchSize = 50
 	for i := 0; i < len(reqs); i += batchSize {
 		end := i + batchSize
@@ -1329,6 +1326,11 @@ func (m *MarketGateway) RegisterSymbols(ctx context.Context, reqs []market.Resis
 		if err != nil {
 			return fmt.Errorf("銘柄一括登録失敗 (batch %d-%d): %w", i, end, err)
 		}
+		m.regMu.Lock()
+		for _, req := range batch {
+			m.registeredSymbols[req.Symbol] = req
+		}
+		m.regMu.Unlock()
 		fmt.Printf("✅ 銘柄一括登録完了 (%d/%d): %d銘柄\n", end, len(reqs), len(batch))
 
 		// レート制限（秒間上限）を考慮し、複数バッチある場合は少し待機
@@ -1397,13 +1399,13 @@ func (m *MarketGateway) toKabuExchageType(exchange order.ExchangeMarket) api.Exc
 }
 
 func (m *MarketGateway) toBaseKabuExchageType(exchange order.ExchangeMarket) api.ExchageType {
+	// kabuステーションAPIの情報系・銘柄登録エンドポイント (/symbol, /board, /register) は
+	// 東証+ (27) や SOR (9) を受け付けず、実市場コード（東証 = 1）を要求する。
 	switch exchange {
-	case order.EXCHANGE_TOSHO, order.EXCHANGE_TOSHO_PLUS: // API仕様で東証+はない
+	case order.EXCHANGE_TOSHO, order.EXCHANGE_TOSHO_PLUS, order.EXCHANGE_SOR:
 		return api.EXCHANGE_TYPE_TOSHO
-	case order.EXCHANGE_SOR:
-		return api.EXCHANGE_TYPE_TOSHO_SOR
 	}
-	return api.EXCHANGE_TYPE_TOSHO_SOR
+	return api.EXCHANGE_TYPE_TOSHO
 }
 func (m *MarketGateway) toPriceStatus(kabuStatus int) tick.PriceStatus {
 	// カブコム仕様: 1:現値, 3:寄付, 4:前引, 5:大引, 2:特別気配, 6:特成...

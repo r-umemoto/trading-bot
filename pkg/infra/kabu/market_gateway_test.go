@@ -1494,3 +1494,45 @@ func TestMarketGateway_UnregisterSymbolAll_ClearsRegisteredSymbols(t *testing.T)
 	}
 }
 
+func TestMarketGateway_ToBaseKabuExchangeType_MapsSORToTosho(t *testing.T) {
+	gw := NewMarketGateway(nil, nil)
+	for _, ex := range []order.ExchangeMarket{order.EXCHANGE_TOSHO, order.EXCHANGE_TOSHO_PLUS, order.EXCHANGE_SOR} {
+		if got := gw.toBaseKabuExchageType(ex); got != api.EXCHANGE_TYPE_TOSHO {
+			t.Errorf("toBaseKabuExchageType(%v) = %v, want EXCHANGE_TYPE_TOSHO (1)", ex, got)
+		}
+	}
+}
+
+func TestMarketGateway_SendOrderRaw_SupportsGeneralAndCorporateAccounts(t *testing.T) {
+	mockClient := &MockKabuClient{}
+	gw := &MarketGateway{client: mockClient}
+
+	cases := []struct {
+		acct order.AccountType
+		want int
+	}{
+		{order.ACCOUNT_GENERAL, 2},
+		{order.ACCOUNT_SPECIAL, 4},
+		{order.ACCOUNT_CORPORATE, 12},
+	}
+	for _, tc := range cases {
+		ord := order.NewOrder("local-acct", "7203", order.ACTION_SELL, 0, 100,
+			order.WithType(order.ORDER_TYPE_MARKET),
+			order.WithCashMargin(order.CASH_MARGIN_MARGIN_EXIT),
+			order.WithRequest(&order.OrderRequest{
+				Exchange:        order.EXCHANGE_TOSHO,
+				SecurityType:    order.SECURITY_TYPE_STOCK,
+				MarginTradeType: order.TRADE_TYPE_GENERAL_DAY,
+				AccountType:     tc.acct,
+				ClosePositions:  []order.ClosePosition{{HoldID: "H1", Qty: 100}},
+			}),
+		)
+		if _, err := gw.SendOrderRaw(context.Background(), order.SendOrderInput{Order: ord}); err != nil {
+			t.Fatalf("SendOrderRaw failed for AccountType=%v: %v", tc.acct, err)
+		}
+		if mockClient.LastSendRequest.AccountType != tc.want {
+			t.Errorf("AccountType=%v -> sent %d, want %d", tc.acct, mockClient.LastSendRequest.AccountType, tc.want)
+		}
+	}
+}
+

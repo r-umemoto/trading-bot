@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"time"
 )
 
@@ -123,7 +124,7 @@ func (c *KabuClient) GetBoardForExchangeContext(ctx context.Context, symbol stri
 	if exchange == 0 {
 		exchange = EXCHANGE_TYPE_TOSHO
 	}
-	endpoint := fmt.Sprintf("/board/%s@%d", symbol, exchange)
+	endpoint := fmt.Sprintf("/board/%s@%d", url.PathEscape(symbol), exchange)
 
 	// ヘッダーセットなどのボイラープレートは一切不要になる
 	resp, err := c.doRequest(ctx, "GET", endpoint, nil)

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"net/url"
 )
 
 // Position は1つの建玉（現在保有しているポジション）を表します
@@ -31,7 +32,7 @@ func (c *KabuClient) GetPositions(product ProductType) ([]Position, error) {
 // GetPositionsContext はコンテキスト付きで現在の建玉一覧を取得します。
 func (c *KabuClient) GetPositionsContext(ctx context.Context, product ProductType) ([]Position, error) {
 	// エンドポイントにクエリパラメータを付与
-	endpoint := fmt.Sprintf("/positions?product=%s", product)
+	endpoint := fmt.Sprintf("/positions?product=%s", url.QueryEscape(string(product)))
 
 	// GETリクエストを送信
 	resp, err := c.doRequest(ctx, "GET", endpoint, nil)

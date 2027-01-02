@@ -2,7 +2,9 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/r-umemoto/trading-bot/pkg/domain/market"
 	"github.com/r-umemoto/trading-bot/pkg/domain/sniper"
@@ -37,8 +39,11 @@ func (s *SystemUseCase) Initialize(ctx context.Context) error {
 		return err
 	}
 
-	// 2. 監視銘柄の登録
+	// 2. 監視銘柄の登録（異常終了後の再起動で 50 銘柄上限に抵触しないよう事前に登録状態をベストエフォートでリセット）
 	fmt.Println("📡 監視銘柄の登録を開始します...")
+	if err := s.gateway.UnregisterSymbolAll(ctx); err != nil {
+		slog.Warn("⚠️ 起動時の事前銘柄全解除に失敗しましたが登録処理を続行します", slog.Any("error", err))
+	}
 	var reqs []market.ResisterSymbolRequest
 	seen := make(map[string]bool)
 
@@ -73,18 +78,21 @@ func (s *SystemUseCase) ForceExit(ctx context.Context) error {
 
 // Shutdown はシステム終了時のポジション全決済と銘柄の全解除を行います
 func (s *SystemUseCase) Shutdown(ctx context.Context) error {
+	var cleanErr error
 	// 1. 撤収・強制終了＆全ポジションのクローズ
 	if err := s.cleaner.CleanAllPositions(ctx); err != nil {
 		fmt.Printf("⚠️ ポジションクローズ失敗: %v\n", err)
+		cleanErr = fmt.Errorf("ポジションクローズ失敗: %w", err)
 	}
 
 	// 2. 監視銘柄の全解除を保証
 	fmt.Println("\n🧹 監視銘柄の登録を解除中...")
+	var unregErr error
 	if err := s.gateway.UnregisterSymbolAll(ctx); err != nil {
-		return fmt.Errorf("銘柄登録解除に失敗: %w", err)
+		unregErr = fmt.Errorf("銘柄登録解除に失敗: %w", err)
 	}
 
-	return nil
+	return errors.Join(cleanErr, unregErr)
 }
 
 

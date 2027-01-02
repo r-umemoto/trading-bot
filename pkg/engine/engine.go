@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,12 @@ type Engine struct {
 	cleanups      []func()
 	nowFunc       func() time.Time
 	checkInterval time.Duration
+	started       atomic.Bool
+}
+
+// HasStarted は usecase.Start が正常完了し、取引稼働フェーズに入ったかどうかを返します。
+func (e *Engine) HasStarted() bool {
+	return e.started.Load()
 }
 
 func NewEngine(usecase UseCaseHandler, cleanups ...func()) *Engine {
@@ -55,6 +62,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	if err := e.usecase.Start(bgCtx); err != nil {
 		return err
 	}
+	e.started.Store(true)
 
 	// 3. 時刻監視（フェーズ1: 強制撤退 / フェーズ2: システム終了キルスイッチ）を起動
 	killCtx, cancel := context.WithCancel(ctx)

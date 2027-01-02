@@ -14,6 +14,13 @@ import (
 	"github.com/r-umemoto/trading-bot/pkg/domain/tick"
 )
 
+var csvJSTLocation = func() *time.Location {
+	if loc, err := time.LoadLocation("Asia/Tokyo"); err == nil {
+		return loc
+	}
+	return time.FixedZone("Asia/Tokyo", 9*60*60)
+}()
+
 // CSVLogger はTickデータを非同期でCSVに書き込むための構造体です
 type CSVLogger struct {
 	tickChan  chan tick.Tick
@@ -46,7 +53,11 @@ func NewCSVLogger(symbol string, date string, outputDir string) (*CSVLogger, err
 	writer := csv.NewWriter(file)
 
 	// ファイルが空（新規作成）の場合はヘッダーを書き込む
-	stat, _ := file.Stat()
+	stat, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
 	if stat.Size() == 0 {
 		header := []string{
 			"Time", "Symbol", "Price", "TradingVolume", "VWAP",
@@ -63,8 +74,15 @@ func NewCSVLogger(symbol string, date string, outputDir string) (*CSVLogger, err
 			"MarketOrderSellQty", "MarketOrderBuyQty",
 			"OverSellQty", "UnderBuyQty",
 		)
-		writer.Write(header)
+		if err := writer.Write(header); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
 		writer.Flush()
+		if err := writer.Error(); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
 	}
 
 	logger := &CSVLogger{
@@ -113,7 +131,7 @@ func (l *CSVLogger) startWriting() {
 
 	writeRecord := func(t tick.Tick) {
 		record := []string{
-			t.CurrentPriceTime.Format("15:04:05.000"), // ミリ秒まで記録
+			t.CurrentPriceTime.In(csvJSTLocation).Format("15:04:05.000"), // JST固定でミリ秒まで記録
 			t.Symbol,
 			strconv.FormatFloat(t.Price, 'f', -1, 64),
 			strconv.FormatFloat(t.TradingVolume, 'f', -1, 64),
