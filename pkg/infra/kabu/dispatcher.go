@@ -30,7 +30,11 @@ type Sender interface {
 	CancelOrderRaw(ctx context.Context, orderID string) error
 }
 
-const defaultDispatchMinInterval = 100 * time.Millisecond // 秒間10発注制限
+const (
+	defaultDispatchMinInterval = 100 * time.Millisecond // 秒間10発注制限
+	inFlightDedupeWindow       = 15 * time.Second       // APIタイムアウト(10秒)より長い安全マージンを確保
+	maxPriorityUpdateBoost     = 9                      // Entry(10)がExit(20)を、Exit(20)がCancel(30)を追い越さない上限
+)
 
 // OrderDispatcher は秒間発注制限を維持しながら優先度順に発注を配信するインフラ層の門番です
 type OrderDispatcher struct {
@@ -122,8 +126,8 @@ func (d *OrderDispatcher) Submit(jobID string, symbol string, ord *order.Order, 
 	// 1. 同一キーが現在 API 送信中 (In-Flight) の場合は二重送信を厳格に遮断
 	if jobID != "" {
 		if inFlightSince, exists := d.inFlightKeys[jobID]; exists {
-			// 10秒以上スタックしていなければ In-Flight 中として重複排除
-			if now.Sub(inFlightSince) < 10*time.Second {
+			// APIタイムアウト(10s)＋マージン(15s)以内は In-Flight 中として重複排除
+			if now.Sub(inFlightSince) < inFlightDedupeWindow {
 				resCh <- order.OrderResult{
 					Symbol: symbol,
 					Order:  ord,
@@ -304,9 +308,16 @@ func (d *OrderDispatcher) pickBestJob() *OrderJob {
 	}
 
 	bestIdx := 0
+	jobScore := func(j *OrderJob) int {
+		boost := j.UpdateCount
+		if boost > maxPriorityUpdateBoost {
+			boost = maxPriorityUpdateBoost
+		}
+		return j.Priority + boost
+	}
 	for i := 1; i < len(d.pendingJobs); i++ {
-		scoreI := d.pendingJobs[i].Priority + d.pendingJobs[i].UpdateCount
-		scoreBest := d.pendingJobs[bestIdx].Priority + d.pendingJobs[bestIdx].UpdateCount
+		scoreI := jobScore(d.pendingJobs[i])
+		scoreBest := jobScore(d.pendingJobs[bestIdx])
 		if scoreI > scoreBest {
 			bestIdx = i
 		} else if scoreI == scoreBest {
@@ -327,12 +338,17 @@ func (d *OrderDispatcher) pickBestJob() *OrderJob {
 }
 
 func (d *OrderDispatcher) executeJob(ctx context.Context, job *OrderJob) {
+	var jobSucceeded bool
 	defer close(job.ResultChan)
 	defer func() {
 		if job.Key != "" {
 			d.jobMu.Lock()
 			delete(d.inFlightKeys, job.Key)
-			d.completedKeys[job.Key] = time.Now()
+			// 送信に成功したジョブのみ1秒間のリバウンド抑止（completedKeys）を記録する。
+			// 一時エラー時に記録するとキャンセル再試行やIFD子注文リトライまで ErrOrderSkipped で握り潰されるのを防ぐ。
+			if jobSucceeded {
+				d.completedKeys[job.Key] = time.Now()
+			}
 			d.jobMu.Unlock()
 		}
 	}()
@@ -342,6 +358,7 @@ func (d *OrderDispatcher) executeJob(ctx context.Context, job *OrderJob) {
 
 	if job.OrderID != "" {
 		err := d.sender.CancelOrderRaw(apiCtx, job.OrderID)
+		jobSucceeded = (err == nil)
 		job.ResultChan <- order.OrderResult{
 			Symbol:  job.Symbol,
 			OrderID: job.OrderID,
@@ -360,6 +377,7 @@ func (d *OrderDispatcher) executeJob(ctx context.Context, job *OrderJob) {
 			}
 			return
 		}
+		jobSucceeded = true
 		// 指針: 内部の状態を更新
 		*job.OrderPtr = *updatedOrder
 		job.ResultChan <- order.OrderResult{

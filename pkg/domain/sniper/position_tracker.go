@@ -21,6 +21,8 @@ type PositionTracker struct {
 	positions                  position.Positions
 	addedAt                    map[string]time.Time
 	lockedAt                   map[string]time.Time // Key: OrderID -> ロック取得時刻
+	knownHoldIDs               map[string]bool      // これまでに観測・約定・採用された建玉ID（分割返済時の親未着誤判定防止）
+	consumedExitHoldQty        map[string]float64   // Key: orderID + "\x00" + holdID -> 当該返済注文で既に消し込み済みの数量
 	reconcileGracePeriod       time.Duration
 	reconcileLockProtectPeriod time.Duration
 	nowFunc                    func() time.Time
@@ -32,11 +34,27 @@ func NewPositionTracker(logger *slog.Logger) *PositionTracker {
 		positions:                  make(position.Positions, 0),
 		addedAt:                    make(map[string]time.Time),
 		lockedAt:                   make(map[string]time.Time),
+		knownHoldIDs:               make(map[string]bool),
+		consumedExitHoldQty:        make(map[string]float64),
 		reconcileGracePeriod:       defaultReconcileGracePeriod,
 		reconcileLockProtectPeriod: defaultReconcileLockProtectPeriod,
 		nowFunc:                    time.Now,
 		logger:                     logger,
 	}
+}
+
+func exitHoldConsumptionKey(orderID, holdID string) string {
+	return orderID + "\x00" + holdID
+}
+
+func (pt *PositionTracker) markHoldIDKnownLocked(holdID string) {
+	if holdID == "" {
+		return
+	}
+	if pt.knownHoldIDs == nil {
+		pt.knownHoldIDs = make(map[string]bool)
+	}
+	pt.knownHoldIDs[holdID] = true
 }
 
 // SetReconcileGracePeriod は新規登録直後の建玉を Reconcile でゴースト誤消去しないための猶予期間を設定します。
@@ -114,6 +132,7 @@ func (pt *PositionTracker) ApplyExecution(sniperID string, symbolCode string, ex
 			pt.addedAt = make(map[string]time.Time)
 		}
 		pt.addedAt[exec.ID] = pt.now()
+		pt.markHoldIDKnownLocked(exec.ID)
 		pt.positions = append(pt.positions, position.Position{
 			ExecutionID: exec.ID,
 			SniperID:    sniperID, // 🌟 エントリー元のスナイパーIDを記録
@@ -167,8 +186,32 @@ func (pt *PositionTracker) reducePositions(
 	closeReason string,
 	recordPnL func(string, float64),
 ) {
+	for _, p := range pt.positions {
+		pt.markHoldIDKnownLocked(p.ExecutionID)
+	}
+
+	effectiveClosePositions := closePositions
+	var beforeLeaves map[string]float64
+	if orderID != "" && len(closePositions) > 0 {
+		beforeLeaves = make(map[string]float64, len(pt.positions))
+		for _, p := range pt.positions {
+			beforeLeaves[p.ExecutionID] = p.LeavesQty
+		}
+		effectiveClosePositions = make([]order.ClosePosition, 0, len(closePositions))
+		for _, cp := range closePositions {
+			consumed := pt.consumedExitHoldQty[exitHoldConsumptionKey(orderID, cp.HoldID)]
+			rem := cp.Qty - consumed
+			if rem > 0 {
+				effectiveClosePositions = append(effectiveClosePositions, order.ClosePosition{
+					HoldID: cp.HoldID,
+					Qty:    rem,
+				})
+			}
+		}
+	}
+
 	// Domain Logic Delegation (FIFO matching and reduction)
-	totalTradePnL, earliestEntryTime, avgEntryPrice := pt.positions.Reduce(sellQty, sellPrice, closePositions, orderID, func(entrySniperID string, pnl float64) {
+	totalTradePnL, earliestEntryTime, avgEntryPrice := pt.positions.Reduce(sellQty, sellPrice, effectiveClosePositions, orderID, func(entrySniperID string, pnl float64) {
 		targetSniper := entrySniperID
 		if targetSniper == "" {
 			targetSniper = sniperID
@@ -177,6 +220,23 @@ func (pt *PositionTracker) reducePositions(
 			recordPnL(targetSniper, pnl)
 		}
 	})
+
+	if orderID != "" && len(beforeLeaves) > 0 {
+		afterLeaves := make(map[string]float64, len(pt.positions))
+		for _, p := range pt.positions {
+			afterLeaves[p.ExecutionID] = p.LeavesQty
+		}
+		if pt.consumedExitHoldQty == nil {
+			pt.consumedExitHoldQty = make(map[string]float64)
+		}
+		for holdID, prevQty := range beforeLeaves {
+			closed := prevQty - afterLeaves[holdID]
+			if closed > 0 {
+				pt.consumedExitHoldQty[exitHoldConsumptionKey(orderID, holdID)] += closed
+			}
+		}
+	}
+
 	pt.pruneAddedAtLocked()
 
 	holdTimeSec := 0.0
@@ -257,6 +317,14 @@ func (pt *PositionTracker) UnlockPositions(orderID string) {
 	defer pt.mu.Unlock()
 	pt.positions.Unlock(orderID)
 	delete(pt.lockedAt, orderID)
+	if orderID != "" && len(pt.consumedExitHoldQty) > 0 {
+		prefix := orderID + "\x00"
+		for k := range pt.consumedExitHoldQty {
+			if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
+				delete(pt.consumedExitHoldQty, k)
+			}
+		}
+	}
 }
 
 func (pt *PositionTracker) UpdateLockOrderID(oldID, newID string) {
@@ -269,11 +337,68 @@ func (pt *PositionTracker) UpdateLockOrderID(oldID, newID string) {
 			pt.lockedAt[newID] = ts
 		}
 	}
+	if oldID != "" && newID != "" && oldID != newID && len(pt.consumedExitHoldQty) > 0 {
+		oldPrefix := oldID + "\x00"
+		for k, val := range pt.consumedExitHoldQty {
+			if len(k) >= len(oldPrefix) && k[:len(oldPrefix)] == oldPrefix {
+				holdID := k[len(oldPrefix):]
+				delete(pt.consumedExitHoldQty, k)
+				pt.consumedExitHoldQty[exitHoldConsumptionKey(newID, holdID)] += val
+			}
+		}
+	}
 }
 
 func (pt *PositionTracker) HasPosition(holdID string) bool {
 	pt.mu.RLock()
 	defer pt.mu.RUnlock()
+	for _, p := range pt.positions {
+		if p.ExecutionID == holdID {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsurePositionAndGetSniperID は指定された実建玉がメモリ上に未登録であれば採用・登録した上で、
+// その建玉を保有するスナイパーIDを返します（強制撤退注文のドメイン正規ルート紐付け用）。
+func (pt *PositionTracker) EnsurePositionAndGetSniperID(pos position.Position, fallbackSniperID string) string {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+
+	if pos.ExecutionID != "" {
+		for i := range pt.positions {
+			if pt.positions[i].ExecutionID == pos.ExecutionID {
+				if pt.positions[i].SniperID == "" && fallbackSniperID != "" {
+					pt.positions[i].SniperID = fallbackSniperID
+				}
+				pt.markHoldIDKnownLocked(pos.ExecutionID)
+				return pt.positions[i].SniperID
+			}
+		}
+		adopted := pos.Clone()
+		if adopted.SniperID == "" {
+			adopted.SniperID = fallbackSniperID
+		}
+		if pt.addedAt == nil {
+			pt.addedAt = make(map[string]time.Time)
+		}
+		pt.addedAt[adopted.ExecutionID] = pt.now()
+		pt.markHoldIDKnownLocked(adopted.ExecutionID)
+		pt.positions = append(pt.positions, adopted)
+		return adopted.SniperID
+	}
+
+	return fallbackSniperID
+}
+
+// WasPositionKnown は指定 holdID の建玉が現在保有中、または過去にこのトラッカーで登録・採用・決済済みかを返します。
+func (pt *PositionTracker) WasPositionKnown(holdID string) bool {
+	pt.mu.RLock()
+	defer pt.mu.RUnlock()
+	if pt.knownHoldIDs[holdID] {
+		return true
+	}
 	for _, p := range pt.positions {
 		if p.ExecutionID == holdID {
 			return true
@@ -337,7 +462,11 @@ func (pt *PositionTracker) Reconcile(symbolCode string, actualPositions []positi
 	for _, p := range actualPositions {
 		if p.Symbol == symbolCode {
 			actualMap[p.ExecutionID] = p
+			pt.markHoldIDKnownLocked(p.ExecutionID)
 		}
+	}
+	for _, p := range pt.positions {
+		pt.markHoldIDKnownLocked(p.ExecutionID)
 	}
 
 	now := pt.now()

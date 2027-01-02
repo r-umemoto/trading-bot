@@ -447,7 +447,7 @@ func TestMarketGateway_CheckAndFireIFD_PartialFill(t *testing.T) {
 		AccountType:     order.ACCOUNT_SPECIAL,
 	}
 
-	gateway.ifdTracker[parentID] = childTemplate
+	gateway.ifd.RegisterParent(parentID, childTemplate)
 
 	// 1. 部分約定 (30株) の発生
 	exec1 := order.Execution{
@@ -491,7 +491,7 @@ func TestMarketGateway_CheckAndFireIFD_PartialFill(t *testing.T) {
 		t.Errorf("expected HoldID exec-1, got %s", job.OrderPtr.Request.ClosePositions[0].HoldID)
 	}
 
-	if !gateway.firedExecutions["exec-1"] {
+	if !gateway.ifd.firedExecutions["exec-1"] {
 		t.Error("expected exec-1 to be marked as fired")
 	}
 
@@ -678,10 +678,10 @@ func TestMarketGateway_GetOrders_RestoresClosePositions(t *testing.T) {
 		{HoldID: "exec-1", Qty: 100},
 	}
 
-	gateway.ifdMu.Lock()
-	gateway.childToParent[childOrderID] = parentOrderID
-	gateway.childClosePositions[childOrderID] = closePositions
-	gateway.ifdMu.Unlock()
+	gateway.ifd.mu.Lock()
+	gateway.ifd.childToParent[childOrderID] = parentOrderID
+	gateway.ifd.childClosePositions[childOrderID] = closePositions
+	gateway.ifd.mu.Unlock()
 
 	// 2. Setup mockClient.Orders
 	mockClient.Orders = []api.Order{
@@ -964,22 +964,20 @@ func TestMarketGateway_CheckAndFireIFD_RetriesOnTransientError(t *testing.T) {
 			AccountType:     order.ACCOUNT_SPECIAL,
 		}),
 	)
-	gateway.ifdMu.Lock()
-	gateway.ifdTracker["parent-1"] = childTemplate
-	gateway.ifdMu.Unlock()
+	gateway.ifd.RegisterParent("parent-1", childTemplate)
 
 	parentOrd := order.NewOrder("parent-1", "7203", order.ACTION_BUY, 2000, 100)
 	parentOrd.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
 	parentOrd.AddExecution(order.Execution{ID: "exec-p1", Price: 2000, Qty: 100})
 
-	// 1回目: 一時エラーで失敗 -> ifdTracker に残り、firedExecutions は未確定であること
+	// 1回目: 一時エラーで失敗 -> ifd.tracker に残り、firedExecutions は未確定であること
 	gateway.checkAndFireIFD(ctx, order.Orders{Orders: []order.Order{*parentOrd}})
 	time.Sleep(250 * time.Millisecond)
 
-	gateway.ifdMu.Lock()
-	_, stillTracked := gateway.ifdTracker["parent-1"]
-	confirmedAfterFail := gateway.firedExecutions["exec-p1"]
-	gateway.ifdMu.Unlock()
+	gateway.ifd.mu.Lock()
+	_, stillTracked := gateway.ifd.tracker["parent-1"]
+	confirmedAfterFail := gateway.ifd.firedExecutions["exec-p1"]
+	gateway.ifd.mu.Unlock()
 	if !stillTracked || confirmedAfterFail {
 		t.Fatalf("expected parent to remain tracked and exec unconfirmed after transient error (tracked=%v, confirmed=%v)", stillTracked, confirmedAfterFail)
 	}
@@ -988,10 +986,10 @@ func TestMarketGateway_CheckAndFireIFD_RetriesOnTransientError(t *testing.T) {
 	gateway.checkAndFireIFD(ctx, order.Orders{Orders: []order.Order{*parentOrd}})
 	time.Sleep(250 * time.Millisecond)
 
-	gateway.ifdMu.Lock()
-	confirmedAfterRetry := gateway.firedExecutions["exec-p1"]
-	parentID := gateway.childToParent["ifd-child-ok"]
-	gateway.ifdMu.Unlock()
+	gateway.ifd.mu.Lock()
+	confirmedAfterRetry := gateway.ifd.firedExecutions["exec-p1"]
+	parentID := gateway.ifd.childToParent["ifd-child-ok"]
+	gateway.ifd.mu.Unlock()
 	if !confirmedAfterRetry || parentID != "parent-1" {
 		t.Fatalf("expected IFD child retry to succeed (confirmed=%v, parentID=%q)", confirmedAfterRetry, parentID)
 	}
@@ -1095,7 +1093,7 @@ func TestMarketGateway_CheckAndFireIFD_PrunesCompletedTrackingMaps(t *testing.T)
 	mockClient := &MockKabuClient{}
 	gateway := NewMarketGateway(nil, nil)
 	gateway.client = mockClient
-	gateway.ifdChildRetainTTL = 20 * time.Millisecond
+	gateway.ifd.childRetainTTL = 20 * time.Millisecond
 
 	parentOrd := order.NewOrder("parent-done", "7203", order.ACTION_BUY, 2000, 100)
 	parentOrd.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
@@ -1104,44 +1102,44 @@ func TestMarketGateway_CheckAndFireIFD_PrunesCompletedTrackingMaps(t *testing.T)
 	childOrd := order.NewOrder("child-done", "7203", order.ACTION_SELL, 2050, 100)
 	childOrd.BypassTransition(order.ORDER_STATUS_FILLED, order.STATE_CLOSED)
 
-	gateway.ifdMu.Lock()
-	gateway.ifdTracker["parent-done"] = order.NewOrder("tpl", "7203", order.ACTION_SELL, 2050, 100)
-	gateway.firedExecutions["exec-done-1"] = true
-	gateway.failedExecAttempts["exec-done-1"] = 1
-	gateway.childToParent["child-done"] = "parent-done"
-	gateway.childClosePositions["child-done"] = []order.ClosePosition{{HoldID: "exec-done-1", Qty: 100}}
-	gateway.ifdMu.Unlock()
+	gateway.ifd.mu.Lock()
+	gateway.ifd.tracker["parent-done"] = order.NewOrder("tpl", "7203", order.ACTION_SELL, 2050, 100)
+	gateway.ifd.firedExecutions["exec-done-1"] = true
+	gateway.ifd.failedExecAttempts["exec-done-1"] = 1
+	gateway.ifd.childToParent["child-done"] = "parent-done"
+	gateway.ifd.childClosePositions["child-done"] = []order.ClosePosition{{HoldID: "exec-done-1", Qty: 100}}
+	gateway.ifd.mu.Unlock()
 
 	report := order.Orders{Orders: []order.Order{*parentOrd, *childOrd}}
 
-	// 1回目: 親完了により ifdTracker / firedExecutions / failedExecAttempts は即解放される。
+	// 1回目: 親完了により tracker / firedExecutions / failedExecAttempts は即解放される。
 	// 子注文メタ情報は配信猶予期間（TTL）内のためまだ残る。
 	gateway.checkAndFireIFD(context.Background(), report)
 
-	gateway.ifdMu.Lock()
-	if _, ok := gateway.ifdTracker["parent-done"]; ok {
-		t.Error("expected parent-done to be removed from ifdTracker")
+	gateway.ifd.mu.Lock()
+	if _, ok := gateway.ifd.tracker["parent-done"]; ok {
+		t.Error("expected parent-done to be removed from ifd.tracker")
 	}
-	if _, ok := gateway.firedExecutions["exec-done-1"]; ok {
+	if _, ok := gateway.ifd.firedExecutions["exec-done-1"]; ok {
 		t.Error("expected exec-done-1 to be pruned from firedExecutions")
 	}
-	if _, ok := gateway.failedExecAttempts["exec-done-1"]; ok {
+	if _, ok := gateway.ifd.failedExecAttempts["exec-done-1"]; ok {
 		t.Error("expected exec-done-1 to be pruned from failedExecAttempts")
 	}
-	if _, ok := gateway.childToParent["child-done"]; !ok {
+	if _, ok := gateway.ifd.childToParent["child-done"]; !ok {
 		t.Error("expected child-done to remain in childToParent during retain TTL")
 	}
-	gateway.ifdMu.Unlock()
+	gateway.ifd.mu.Unlock()
 
 	// 2回目: TTL 経過後に /orders レスポンスから子注文が消えていても childToParent / childClosePositions / completedChildSeen が解放されること
 	time.Sleep(30 * time.Millisecond)
 	gateway.checkAndFireIFD(context.Background(), order.Orders{})
 
-	gateway.ifdMu.Lock()
-	defer gateway.ifdMu.Unlock()
-	if len(gateway.childToParent) != 0 || len(gateway.childClosePositions) != 0 || len(gateway.completedChildSeen) != 0 {
+	gateway.ifd.mu.Lock()
+	defer gateway.ifd.mu.Unlock()
+	if len(gateway.ifd.childToParent) != 0 || len(gateway.ifd.childClosePositions) != 0 || len(gateway.ifd.completedChildSeen) != 0 {
 		t.Fatalf("expected completed child maps to be pruned even when absent from report, got childToParent=%v childClosePositions=%v seen=%v",
-			gateway.childToParent, gateway.childClosePositions, gateway.completedChildSeen)
+			gateway.ifd.childToParent, gateway.ifd.childClosePositions, gateway.ifd.completedChildSeen)
 	}
 }
 

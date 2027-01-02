@@ -387,22 +387,6 @@ func (ot *OrderTracker) Update(report order.Orders, detail symbol.Symbol, now ti
 
 		reconciled, newExecs := order.ReconcileOrders(combined, report, detail.Code, ot.processedExecutions, now)
 
-		// Unlock positions for orders that are no longer active
-		for _, old := range combined {
-			found := false
-			for _, curr := range reconciled {
-				if curr.ID == old.ID {
-					found = true
-					break
-				}
-			}
-			if !found {
-				if ot.positions != nil {
-					ot.positions.UnlockPositions(old.ID)
-				}
-			}
-		}
-
 		// 3. Clean up the tombstones list (remove resurrected ones and keep only ones created within 30s)
 		var nextTombstones []tombstoneEntry
 		for _, t := range ot.tombstones[sniperID] {
@@ -540,14 +524,16 @@ func (ot *OrderTracker) Update(report order.Orders, detail symbol.Symbol, now ti
 
 			} else {
 				// --- 2. 決済約定（EXIT）の場合 ---
+				// 複数ロット返済の分割約定（1回目の約定で先の建玉が消滅済み）や野良建玉採用後の分割約定を
+				// 「親エントリー未着」と誤認して永久保留しないよう、現在保有中だけでなく既知・処理済み HoldID も解決済みと判定する。
 				var missingHoldIDs []string
 				if pe.ParentOrder != nil && pe.ParentOrder.Request != nil {
 					for _, cp := range pe.ParentOrder.Request.ClosePositions {
-						hasPos := false
-						if ot.positions != nil {
-							hasPos = ot.positions.HasPosition(cp.HoldID)
+						knownOrPresent := ot.processedExecutions[cp.HoldID]
+						if !knownOrPresent && ot.positions != nil {
+							knownOrPresent = ot.positions.WasPositionKnown(cp.HoldID)
 						}
-						if !hasPos {
+						if !knownOrPresent {
 							missingHoldIDs = append(missingHoldIDs, cp.HoldID)
 						}
 					}
@@ -573,6 +559,22 @@ func (ot *OrderTracker) Update(report order.Orders, detail symbol.Symbol, now ti
 					onExecution(sniperID, pe.Execution, pe.Action, pe.OrderCreatedAt, pe.ParentOrder)
 					pe.ParentOrder.AddExecution(pe.Execution)
 					ot.processedExecutions[pe.Execution.ID] = true
+				}
+			}
+		}
+
+		// 約定の消し込み適用をすべて完了した後に、アクティブから外れた注文の建玉ロックおよび消し込み履歴を解放する
+		for _, old := range combined {
+			found := false
+			for _, curr := range reconciled {
+				if curr.ID == old.ID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if ot.positions != nil {
+					ot.positions.UnlockPositions(old.ID)
 				}
 			}
 		}

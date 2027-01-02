@@ -301,6 +301,60 @@ func TestSniper_BuildOrderPairWithIfDone(t *testing.T) {
 	}
 }
 
+// C-5 回帰テスト: 保有ポジション返済・縮小・ドテン時に戦略が HasIfDone: true を返しても、
+// 返済注文には IfDone 子注文が付与されず、かつ次Tickで無限キャンセル・再発注ループに陥らないことを検証する。
+func TestSniper_ExitOrderNeverAttachesIfDoneOrLoopsCancelReplace(t *testing.T) {
+	detail := symbol.Symbol{Code: "9434", PriceRangeGroup: symbol.PRICE_RANGE_GROUP_TSE_STANDARD}
+	strat := &ControllableStrategy{}
+	s := NewSniper("sniper-c5", detail, strat, &strategy.TouchTTLPolicy{TTL: time.Second}, order.EXCHANGE_TOSHO, nil)
+	nest := NewSniperNest("9434", detail, []*Sniper{s}, nil)
+
+	// 200株ロング保有中
+	nest.positions.ApplyExecution(s.ID, "9434", order.Execution{
+		ID:    "hold-c5-1",
+		Price: 2000,
+		Qty:   200,
+	}, order.ACTION_BUY, nil, nil)
+
+	// 戦略が 100株への縮小（指値 2020 返済売り）を返しつつ HasIfDone: true (ExitPrice: 2100) もセットしていたケース
+	target := strategy.TargetPosition{
+		Qty:           100,
+		Price:         2020,
+		OrderType:     order.ORDER_TYPE_LIMIT,
+		Reason:        "ScaleOutHalf",
+		HasIfDone:     true,
+		ExitPrice:     2100,
+		ExitOrderType: order.ORDER_TYPE_LIMIT,
+		ExitReason:    "TP",
+	}
+
+	now := time.Now()
+	tk := tick.Tick{Symbol: "9434", Price: 2015, CurrentPriceTime: now}
+	b1 := nest.ReconcileTarget(s.ID, tk, target, s.Exchange, s.MarginTradeType, s.AccountType, s.ExecutionPolicy)
+	ob1, ok := b1.(OrderBullet)
+	if !ok {
+		t.Fatalf("expected OrderBullet on 1st tick, got %T (%+v)", b1, b1)
+	}
+	if ob1.Order.CashMargin != order.CASH_MARGIN_MARGIN_EXIT {
+		t.Fatalf("expected CASH_MARGIN_MARGIN_EXIT, got %v", ob1.Order.CashMargin)
+	}
+	if ob1.Order.IfDone != nil {
+		t.Fatalf("expected exit order NEVER to carry IfDone child order, got %+v", ob1.Order.IfDone)
+	}
+	if ob1.Order.OrderPrice != 2020 {
+		t.Fatalf("expected exit order price 2020, got %f", ob1.Order.OrderPrice)
+	}
+
+	// 取引所で受付完了した状態を模擬し、次Tickで同一ターゲットを再評価 -> CancelBullet が発火せず nil（維持）となること
+	nest.AddOrder(s.ID, ob1.Order)
+	nest.UpdateOrderID(s.ID, ob1.Order, "server-exit-c5")
+
+	b2 := nest.ReconcileTarget(s.ID, tick.Tick{Symbol: "9434", Price: 2016, CurrentPriceTime: now.Add(time.Second)}, target, s.Exchange, s.MarginTradeType, s.AccountType, s.ExecutionPolicy)
+	if b2 != nil {
+		t.Fatalf("expected nil bullet on 2nd tick (no cancel-replace loop), got %T (%+v)", b2, b2)
+	}
+}
+
 func TestSniper_MatchPositionsToClose(t *testing.T) {
 	detail := symbol.Symbol{Code: "9434"}
 	nest := NewSniperNest("9434", detail, nil, nil)
